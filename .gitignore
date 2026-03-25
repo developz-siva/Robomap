@@ -6,8 +6,9 @@ __pycache__/
 *.pyc
 *.pyo
 
-# Survey logs (generated at runtime, not committed)
-survey_logs/
+# Survey logs (generated at runtime — keep folder, ignore contents)
+logs/*
+!logs/.gitkeep
 
 # OS
 .DS_Store
