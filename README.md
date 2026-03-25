@@ -20,6 +20,9 @@ A Raspberry Pi 4B + Adeept 4WD Mecanum Wheel robot that carries an Android phone
 ```
 Robomap/
 ├── scripts/
+│   ├── motor_ctrl.py         # PCA9685 Mecanum motor control (forward/strafe/turn)
+│   ├── bt_controller.py      # Bluetooth SPP server — receives Dabble app commands
+│   ├── position_logger.py    # Dead-reckoning (x,y) position tracker
 │   ├── adb_collector.py      # ADB signal collector with live terminal dashboard
 │   └── dashboard_app.py      # Flask web dashboard (browser UI)
 ├── docs/
@@ -33,6 +36,9 @@ Robomap/
 
 | File | Purpose |
 |---|---|
+| `scripts/motor_ctrl.py` | Controls all four Mecanum motors via the PCA9685 PWM chip over I2C. Provides `forward()`, `backward()`, `turn_left/right()`, `strafe_left/right()`, `stop()`. |
+| `scripts/bt_controller.py` | Bluetooth RFCOMM server. Accepts commands from the Dabble app and calls the matching `motor_ctrl` function. |
+| `scripts/position_logger.py` | Dead-reckoning position tracker — estimates (x, y, heading) from move duration × speed constant. Includes interactive speed calibration mode. |
 | `scripts/adb_collector.py` | Polls WiFi (BSSID, RSSI, TX/RX, band) and 5G/LTE (RSRP, RSRQ, SINR) from the phone via ADB. Configurable duration and interval. Live terminal dashboard + session averages. |
 | `scripts/dashboard_app.py` | Flask web dashboard — start/stop collection from browser, live signal metrics, session averages, roaming event table. |
 | `docs/WiFi_5G_Survey_Robot_Guide.docx` | Architecture overview, CSV schemas, heatmap generation with RBFInterpolator. |
