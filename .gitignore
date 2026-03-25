@@ -1,0 +1,14 @@
+# Temporary Office lock files
+~$*
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Survey logs (generated at runtime, not committed)
+survey_logs/
+
+# OS
+.DS_Store
+Thumbs.db
