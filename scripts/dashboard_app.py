@@ -54,6 +54,15 @@ survey = {
 }
 survey_lock = threading.Lock()
 
+# ── DUT config ──────────────────────────────────────────────────────────────────
+# mode: "phone"    → ADB (Android phone connected via USB)
+#       "usb_wifi" → USB WiFi adapter plugged into Pi (e.g. wlan1)
+dut_config = {
+    "mode":          "phone",
+    "usb_interface": "wlan1",
+}
+dut_lock = threading.Lock()
+
 METRIC_LABELS = {
     "rssi_dbm":     "Signal Strength (dBm)",
     "tx_mbps":      "TX Speed (Mbps)",
@@ -115,6 +124,44 @@ def get_cell():
     info['lte_snr']  = safe(r'rssnr\s*=\s*([-\d]+)',       out) if info['nr_rsrp'] is None else None
     return info
 
+def get_wifi_usb(interface='wlan1'):
+    """Read WiFi metrics from a local USB WiFi adapter using 'iw dev <iface> link'."""
+    info = {}
+    try:
+        r = subprocess.run(['iw', 'dev', interface, 'link'],
+                           capture_output=True, text=True, timeout=5)
+        out = r.stdout
+        if 'Not connected' in out:
+            info['error'] = f'{interface} not connected to any AP'
+            return info
+        m = re.search(r'Connected to ([0-9a-fA-F:]{17})', out)
+        info['bssid'] = m.group(1).lower() if m else None
+        m = re.search(r'SSID:\s*(.+)', out)
+        info['ssid'] = m.group(1).strip() if m else None
+        m = re.search(r'signal:\s*([-\d]+)\s*dBm', out)
+        info['rssi_dbm'] = int(m.group(1)) if m else None
+        m = re.search(r'tx bitrate:\s*([\d.]+)', out)
+        info['tx_mbps'] = round(float(m.group(1)), 1) if m else None
+        m = re.search(r'rx bitrate:\s*([\d.]+)', out)
+        info['rx_mbps'] = round(float(m.group(1)), 1) if m else None
+        m = re.search(r'freq:\s*(\d+)', out)
+        freq = int(m.group(1)) if m else None
+        info['freq_mhz'] = freq
+        if freq:
+            if freq >= 5925:   info['band'] = '6 GHz'
+            elif freq >= 5000: info['band'] = '5 GHz'
+            else:              info['band'] = '2.4 GHz'
+        # Wi-Fi 7 capable adapters will show VHT/HE/EHT in the bitrate line
+        if 'EHT' in out:      info['wifi_std'] = 'Wi-Fi 7'
+        elif 'HE' in out:     info['wifi_std'] = 'Wi-Fi 6'
+        elif 'VHT' in out:    info['wifi_std'] = '802.11ac'
+        elif 'MCS' in out:    info['wifi_std'] = '802.11n'
+    except FileNotFoundError:
+        info['error'] = 'iw not found — sudo apt install iw'
+    except Exception as e:
+        info['error'] = str(e)
+    return info
+
 def compute_avgs(samples):
     avgs = {}
     for k in ['rssi_dbm','tx_mbps','rx_mbps']:
@@ -155,6 +202,86 @@ def run_iperf(server_ip, duration=5, protocol='tcp', reverse=False):
         return {'error': 'iperf3 not found — sudo apt install iperf3'}
     except Exception as e:
         return {'error': str(e)}
+
+def _parse_iperf_json(d, protocol, reverse):
+    """Shared JSON parsing for iperf3 output regardless of execution method."""
+    if protocol == 'udp':
+        s = d['end']['sum']
+        return {'mbps':         round(s['bits_per_second'] / 1e6, 2),
+                'jitter_ms':    round(s.get('jitter_ms', 0), 2),
+                'lost_packets': s.get('lost_packets', 0),
+                'lost_percent': round(s.get('lost_percent', 0), 2),
+                'packets':      s.get('packets', 0)}
+    else:
+        key = 'sum_received' if reverse else 'sum_sent'
+        s   = d['end'].get(key, {})
+        return {'mbps':        round(s.get('bits_per_second', 0) / 1e6, 2),
+                'retransmits': d['end'].get('sum_sent', {}).get('retransmits', 0)}
+
+def run_iperf_adb(server_ip, duration=5, protocol='tcp', reverse=False):
+    """Run iperf3 ON THE PHONE via 'adb shell'.
+    Requires iperf3 binary pushed to /data/local/tmp/iperf3 on the phone:
+      adb push iperf3-arm64 /data/local/tmp/iperf3
+      adb shell chmod +x /data/local/tmp/iperf3
+    """
+    if not server_ip:
+        return {'error': 'No server IP set'}
+    cmd_str = f'/data/local/tmp/iperf3 -c {server_ip} -t {duration} -J'
+    if protocol == 'udp': cmd_str += ' -u -b 0'
+    if reverse:           cmd_str += ' -R'
+    try:
+        r = subprocess.run(['adb', 'shell', cmd_str],
+                           capture_output=True, text=True, timeout=duration + 20)
+        raw = r.stdout.strip()
+        if not raw or raw.startswith('iperf3: error'):
+            return {'error': raw or 'iperf3 not found on phone — see install note'}
+        d = json.loads(raw)
+        return _parse_iperf_json(d, protocol, reverse)
+    except subprocess.TimeoutExpired:
+        return {'error': 'iperf3 (phone ADB) timed out'}
+    except json.JSONDecodeError:
+        return {'error': f'iperf3 ADB parse error: {r.stdout[:120]}'}
+    except Exception as e:
+        return {'error': f'ADB iperf3: {e}'}
+
+def run_iperf_local(server_ip, duration=5, protocol='tcp', reverse=False, interface=None):
+    """Run iperf3 locally on the Pi, optionally bound to a specific interface (e.g. wlan1)."""
+    if not server_ip:
+        return {'error': 'No server IP set'}
+    cmd = ['iperf3', '-c', server_ip, '-t', str(duration), '-J']
+    if interface: cmd += ['--bind-dev', interface]
+    if protocol == 'udp': cmd += ['-u', '-b', '0']
+    if reverse:           cmd += ['-R']
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=duration + 20)
+        d = json.loads(r.stdout)
+        return _parse_iperf_json(d, protocol, reverse)
+    except subprocess.TimeoutExpired:
+        return {'error': 'iperf3 (local) timed out'}
+    except FileNotFoundError:
+        return {'error': 'iperf3 not found — sudo apt install iperf3'}
+    except Exception as e:
+        return {'error': str(e)}
+
+def run_iperf_dut(server_ip, duration=5, protocol='tcp', reverse=False):
+    """Dispatch iperf3 to the correct DUT based on dut_config['mode']."""
+    with dut_lock:
+        mode  = dut_config['mode']
+        iface = dut_config['usb_interface']
+    if mode == 'usb_wifi':
+        return run_iperf_local(server_ip, duration, protocol, reverse, interface=iface)
+    else:  # phone (ADB)
+        return run_iperf_adb(server_ip, duration, protocol, reverse)
+
+def get_wifi_dut():
+    """Get WiFi metrics from whichever DUT is active."""
+    with dut_lock:
+        mode  = dut_config['mode']
+        iface = dut_config['usb_interface']
+    if mode == 'usb_wifi':
+        return get_wifi_usb(iface), {}
+    else:
+        return get_wifi(), get_cell()
 
 # ── Heatmap generation ─────────────────────────────────────────────────────────
 def generate_heatmap_img(points, metric, floorplan_path, radius=30):
@@ -479,6 +606,39 @@ td{padding:6px 8px;border-bottom:1px solid #21262d;}
 <!-- SURVEY TAB -->
 <div id="tab-survey" class="tab-pane">
 <div class="ctrl">
+  <h2>&#9881; DUT Mode</h2>
+  <div class="row" style="align-items:flex-start;gap:20px;flex-wrap:wrap;">
+    <div>
+      <label>Device Under Test (DUT)</label>
+      <div style="display:flex;gap:10px;margin-top:6px;">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--white)">
+          <input type="radio" name="dut-mode" value="phone" checked onchange="setDut()">
+          📱 Phone (ADB)
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--white)">
+          <input type="radio" name="dut-mode" value="usb_wifi" onchange="setDut()">
+          📡 USB WiFi Adapter
+        </label>
+      </div>
+    </div>
+    <div id="iface-wrap" style="display:none">
+      <label>USB Interface Name</label>
+      <input type="text" id="usb-iface" value="wlan1" placeholder="wlan1" style="width:120px"
+             onchange="setDut()">
+    </div>
+    <div id="dut-status" style="font-size:.82rem;color:var(--dim);align-self:flex-end;padding-bottom:4px"></div>
+  </div>
+  <div id="phone-note" style="margin-top:10px;font-size:.8rem;color:var(--dim)">
+    iPerf3 runs via <code style="color:var(--cyan)">adb shell /data/local/tmp/iperf3</code>.
+    Push the binary first: <code style="color:var(--cyan)">adb push iperf3-arm64 /data/local/tmp/iperf3 &amp;&amp; adb shell chmod +x /data/local/tmp/iperf3</code>
+  </div>
+  <div id="usb-note" style="margin-top:10px;font-size:.8rem;color:var(--dim);display:none">
+    WiFi metrics read from <code style="color:var(--cyan)">iw dev wlan1 link</code>.
+    iPerf3 runs locally on the Pi bound to the USB interface.
+    Make sure the USB adapter is connected to your test WiFi network.
+  </div>
+</div>
+<div class="ctrl">
   <h2>&#9881; Survey Settings</h2>
   <div class="row">
     <div><label>iPerf3 Server IP</label><input type="text" id="srv-ip" placeholder="192.168.1.x"></div>
@@ -491,7 +651,7 @@ td{padding:6px 8px;border-bottom:1px solid #21262d;}
       <label><input type="checkbox" id="chk-tcpul" checked> TCP Upload</label>
       <label><input type="checkbox" id="chk-udpdl" checked> UDP Download</label>
       <label><input type="checkbox" id="chk-udpul"> UDP Upload</label>
-      <label><input type="checkbox" id="chk-wifi" checked> WiFi / ADB metrics</label>
+      <label><input type="checkbox" id="chk-wifi" checked> WiFi metrics</label>
     </div>
   </div>
 </div>
@@ -649,6 +809,39 @@ async function startCol(){const dur=parseInt(document.getElementById('duration')
 async function startCont(){const ivl=parseFloat(document.getElementById('interval').value)||5;await fetch('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({duration:0,interval:ivl})});}
 async function stopCol(){await fetch('/api/stop',{method:'POST'});}
 setInterval(fetchState,3000);fetchState();
+
+// DUT mode
+async function setDut(){
+  const mode=document.querySelector('input[name="dut-mode"]:checked').value;
+  const iface=document.getElementById('usb-iface').value||'wlan1';
+  document.getElementById('iface-wrap').style.display=mode==='usb_wifi'?'':'none';
+  document.getElementById('phone-note').style.display=mode==='phone'?'':'none';
+  document.getElementById('usb-note').style.display=mode==='usb_wifi'?'':'none';
+  // Update usb-note interface name dynamically
+  document.getElementById('usb-note').innerHTML=
+    `WiFi metrics read from <code style="color:var(--cyan)">iw dev ${iface} link</code>. `+
+    `iPerf3 runs locally on the Pi bound to the USB interface. `+
+    `Make sure the USB adapter is connected to your test WiFi network.`;
+  const ds=document.getElementById('dut-status');
+  ds.textContent='Applying...';
+  try{
+    const r=await fetch('/api/set_dut',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({mode,usb_interface:iface})});
+    const d=await r.json();
+    if(mode==='usb_wifi'){
+      const w=d.status?.wifi_check||{};
+      if(w.error) ds.innerHTML=`<span style="color:var(--red)">⚠ ${w.error}</span>`;
+      else ds.innerHTML=`<span style="color:var(--green)">✓ ${iface}: ${w.ssid||'?'} ${w.rssi_dbm!=null?w.rssi_dbm+' dBm':''}</span>`;
+    } else {
+      const ok=d.status?.adb_connected;
+      ds.innerHTML=ok?`<span style="color:var(--green)">✓ Phone ADB connected</span>`
+                     :`<span style="color:var(--yellow)">⚠ No ADB device found</span>`;
+    }
+  }catch(e){ds.textContent='Error: '+e;}
+}
+// initialise DUT status on page load
+window.addEventListener('DOMContentLoaded',()=>setDut());
 
 // Floor plan
 const canvas=document.getElementById('fp-canvas');
@@ -855,25 +1048,26 @@ def api_measure_point():
           "timestamp": datetime.datetime.now().isoformat(timespec='seconds')}
 
     if run_wifi:
-        wifi = get_wifi(); cell = get_cell()
+        wifi, cell = get_wifi_dut()
         pt.update({k: wifi.get(k) for k in ['bssid','ssid','rssi_dbm','tx_mbps','rx_mbps','band','wifi_std']})
         pt.update({k: cell.get(k) for k in ['nr_rsrp','nr_rsrq','nr_sinr','lte_rsrp','lte_snr']})
+        if wifi.get('error'): pt['wifi_error'] = wifi['error']
 
     if server_ip:
         if run_tcpdl:
-            r = run_iperf(server_ip, iperf_dur, 'tcp', reverse=True)
+            r = run_iperf_dut(server_ip, iperf_dur, 'tcp', reverse=True)
             pt['tcp_dl_mbps'] = r.get('mbps'); pt.setdefault('iperf_error', r.get('error'))
         if run_tcpul:
-            r = run_iperf(server_ip, iperf_dur, 'tcp', reverse=False)
+            r = run_iperf_dut(server_ip, iperf_dur, 'tcp', reverse=False)
             pt['tcp_ul_mbps'] = r.get('mbps')
         if run_udpdl:
-            r = run_iperf(server_ip, iperf_dur, 'udp', reverse=True)
+            r = run_iperf_dut(server_ip, iperf_dur, 'udp', reverse=True)
             pt['udp_dl_mbps']  = r.get('mbps')
             pt['jitter_ms']    = r.get('jitter_ms')
             pt['lost_packets'] = r.get('lost_packets')
             pt['lost_percent'] = r.get('lost_percent')
         if run_udpul:
-            r = run_iperf(server_ip, iperf_dur, 'udp', reverse=False)
+            r = run_iperf_dut(server_ip, iperf_dur, 'udp', reverse=False)
             pt['udp_ul_mbps']  = r.get('mbps')
 
     with survey_lock:
@@ -894,6 +1088,31 @@ def api_measure_point():
 def api_clear_survey():
     with survey_lock: survey["points"] = []
     return jsonify({"status":"cleared"})
+
+@app.route("/api/get_dut")
+def api_get_dut():
+    with dut_lock:
+        return jsonify(dict(dut_config))
+
+@app.route("/api/set_dut", methods=["POST"])
+def api_set_dut():
+    data = request.get_json(force=True) or {}
+    with dut_lock:
+        if 'mode' in data:
+            dut_config['mode'] = data['mode']          # "phone" or "usb_wifi"
+        if 'usb_interface' in data:
+            dut_config['usb_interface'] = data['usb_interface']
+    # If usb_wifi mode, do a quick sanity check
+    status = {}
+    with dut_lock:
+        mode  = dut_config['mode']
+        iface = dut_config['usb_interface']
+    if mode == 'usb_wifi':
+        info = get_wifi_usb(iface)
+        status['wifi_check'] = info
+    else:
+        status['adb_connected'] = adb_connected()
+    return jsonify({"dut": dict(dut_config), "status": status})
 
 # ── Flask routes — Heatmap & Report ────────────────────────────────────────────
 @app.route("/api/generate_heatmap", methods=["POST"])
