@@ -1,40 +1,35 @@
 #!/usr/bin/env python3
 """
-bt_controller.py — Bluetooth SPP Controller (Dabble app)
-=========================================================
-Opens a Bluetooth RFCOMM server on the Raspberry Pi and accepts
-commands from the Dabble mobile app (GamePad module).
+bt_controller.py — Bluetooth RFCOMM Controller
+===============================================
+Binds to RFCOMM channel 1 and accepts text commands from any paired
+Bluetooth device (Serial Bluetooth Terminal app, Dabble, etc.)
 
-Dabble command strings received over BT:
-  'forward', 'backward', 'left', 'right',
-  'strafe_l', 'strafe_r', 'stop'
+Commands (send as plain text, newline-terminated):
+  forward, backward, left, right, strafe_l, strafe_r, stop
 
-Requirements:
-  sudo apt install bluetooth bluez python3-bluetooth -y
-  pip install pybluez --break-system-packages
-
-Pairing:
-  sudo bluetoothctl
-  > power on
-  > discoverable on
-  > pairable on
-  > agent on
-  > default-agent
-  (pair from Dabble app, then 'trust <MAC>')
+Recommended control app: "Serial Bluetooth Terminal" (Android / iOS)
+  - Pair Pi in phone Bluetooth settings first
+  - Open app → Devices → select raspberrypi
+  - Send: forward<newline>  backward<newline>  etc.
 
 Run:
-  python3 bt_controller.py
+  sudo python3 bt_controller.py
 
-Systemd service: see docs/WiFi_Survey_Robot_Setup_Guide.docx
+No SDP / advertise_service needed — binds directly to RFCOMM channel 1.
 """
 
 import bluetooth
-import motor_ctrl
 import sys
 import time
+import os
+import sys
 
-SERVICE_NAME = "SurveyBot"
-SERVICE_UUID = "94f39d29-7d6d-437d-973b-fba39e49d4ee"
+# Add scripts dir to path so motor_ctrl imports correctly
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import motor_ctrl
+
+RFCOMM_CHANNEL = 1
 
 COMMAND_MAP = {
     'forward':   motor_ctrl.forward,
@@ -44,27 +39,38 @@ COMMAND_MAP = {
     'strafe_l':  motor_ctrl.strafe_left,
     'strafe_r':  motor_ctrl.strafe_right,
     'stop':      motor_ctrl.stop,
+    'w':         motor_ctrl.forward,
+    's':         motor_ctrl.backward,
+    'a':         motor_ctrl.turn_left,
+    'd':         motor_ctrl.turn_right,
+    'q':         motor_ctrl.strafe_left,
+    'e':         motor_ctrl.strafe_right,
+    'x':         motor_ctrl.stop,
 }
 
 def serve():
     server_sock = bluetooth.BluetoothSocket(bluetooth.RFCOMM)
-    server_sock.bind(("", bluetooth.PORT_ANY))
+    import socket; server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+    try:
+        server_sock.bind(("", RFCOMM_CHANNEL))
+    except Exception as ex:
+        print(f"Failed to bind to RFCOMM channel {RFCOMM_CHANNEL}: {ex}")
+        print("Try: sudo rfcomm release all")
+        sys.exit(1)
+
     server_sock.listen(1)
-    port = server_sock.getsockname()[1]
-
-    bluetooth.advertise_service(
-        server_sock, SERVICE_NAME,
-        service_id=SERVICE_UUID,
-        service_classes=[SERVICE_UUID, bluetooth.SERIAL_PORT_CLASS],
-        profiles=[bluetooth.SERIAL_PORT_PROFILE],
-    )
-
-    print(f"Waiting for Dabble connection on RFCOMM port {port}…")
+    print(f"✅ Bluetooth RFCOMM listening on channel {RFCOMM_CHANNEL}")
+    print("   Pair phone with Pi, then connect via 'Serial Bluetooth Terminal' app")
+    print("   Commands: forward / backward / left / right / strafe_l / strafe_r / stop")
+    print("   Single-key: w=forward  s=backward  a=left  d=right  q=strafe_l  e=strafe_r  x=stop")
+    print()
 
     while True:
         try:
+            print("Waiting for connection...")
             client_sock, client_info = server_sock.accept()
-            print(f"Connected: {client_info}")
+            print(f"Connected: {client_info[0]}")
             motor_ctrl.stop()
 
             buf = ""
@@ -74,21 +80,25 @@ def serve():
                     if not data:
                         break
                     buf += data.decode('utf-8', errors='ignore')
-                    # Commands are newline-terminated
+
+                    # Process all complete lines
                     while '\n' in buf:
                         line, buf = buf.split('\n', 1)
                         cmd = line.strip().lower()
+                        if not cmd:
+                            continue
                         if cmd in COMMAND_MAP:
                             print(f"  CMD: {cmd}")
                             COMMAND_MAP[cmd]()
-                        elif cmd:
-                            print(f"  Unknown cmd: {cmd!r}")
-            except OSError:
-                pass
+                        else:
+                            print(f"  Unknown: {cmd!r}")
+
+            except OSError as e:
+                print(f"Connection lost: {e}")
             finally:
                 motor_ctrl.stop()
                 client_sock.close()
-                print("Client disconnected.")
+                print("Client disconnected.\n")
 
         except KeyboardInterrupt:
             print("\nShutting down.")
