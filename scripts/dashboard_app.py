@@ -183,12 +183,12 @@ def compute_avgs(samples):
     return avgs
 
 # ── iPerf3 helpers ─────────────────────────────────────────────────────────────
-def run_iperf(server_ip, duration=5, protocol='tcp', reverse=False):
+def run_iperf(server_ip, duration=5, protocol='tcp', reverse=False, udp_bw='50M'):
     if not server_ip:
         return {'error': 'No server IP set'}
     cmd = ['iperf3', '-c', server_ip, '-t', str(duration), '-J']
     if protocol == 'udp':
-        cmd += ['-u', '-b', '0']
+        cmd += ['-u', '-b', udp_bw, '--get-server-output']
     if reverse:
         cmd += ['-R']
     try:
@@ -214,14 +214,44 @@ def run_iperf(server_ip, duration=5, protocol='tcp', reverse=False):
         return {'error': str(e)}
 
 def _parse_iperf_json(d, protocol, reverse):
-    """Shared JSON parsing for iperf3 output regardless of execution method."""
+    """Shared JSON parsing for iperf3 output regardless of execution method.
+
+    UDP notes:
+    - d['end']['sum'] contains SENDER stats (bits_per_second = what was sent,
+      which equals the -b target rate, NOT the received WiFi throughput).
+    - Receiver stats (jitter, lost_percent) are returned by the server and
+      embedded in d['end']['sum'] when --get-server-output is used.
+    - For DL (reverse): client is receiver → jitter/loss in d['end']['sum']
+      are the client's received stats — correct.
+    - For UL (normal):  server is receiver → jitter/loss only available via
+      server_output_json in d. We extract those here.
+    - Actual received Mbps for UDP is taken from server_output_json when
+      available, otherwise falls back to sender rate (marked as sent_mbps).
+    """
     if protocol == 'udp':
         s = d['end']['sum']
-        return {'mbps':         round(s['bits_per_second'] / 1e6, 2),
-                'jitter_ms':    round(s.get('jitter_ms', 0), 2),
-                'lost_packets': s.get('lost_packets', 0),
-                'lost_percent': round(s.get('lost_percent', 0), 2),
-                'packets':      s.get('packets', 0)}
+        result = {
+            'sent_mbps':    round(s.get('bits_per_second', 0) / 1e6, 2),
+            'jitter_ms':    round(s.get('jitter_ms', 0), 2),
+            'lost_packets': s.get('lost_packets', 0),
+            'lost_percent': round(s.get('lost_percent', 0), 2),
+            'packets':      s.get('packets', 0),
+        }
+        # Try to get actual received throughput from server output
+        srv = d.get('server_output_json') or {}
+        srv_sum = (srv.get('end') or {}).get('sum') or {}
+        if srv_sum.get('bits_per_second'):
+            result['mbps'] = round(srv_sum['bits_per_second'] / 1e6, 2)
+            # Prefer server-side jitter/loss (receiver is authoritative)
+            if srv_sum.get('jitter_ms') is not None:
+                result['jitter_ms']    = round(srv_sum['jitter_ms'], 2)
+                result['lost_percent'] = round(srv_sum.get('lost_percent', 0), 2)
+                result['lost_packets'] = srv_sum.get('lost_packets', 0)
+        else:
+            # No server output — for DL the client IS the receiver so sum is correct
+            # For UL the sender rate is all we have
+            result['mbps'] = result['sent_mbps']
+        return result
     else:
         key = 'sum_received' if reverse else 'sum_sent'
         s   = d['end'].get(key, {})
@@ -237,7 +267,7 @@ def run_iperf_adb(server_ip, duration=5, protocol='tcp', reverse=False):
     if not server_ip:
         return {'error': 'No server IP set'}
     cmd_str = f'/data/local/tmp/iperf3 -c {server_ip} -t {duration} -J'
-    if protocol == 'udp': cmd_str += ' -u -b 0'
+    if protocol == 'udp': cmd_str += ' -u -b 50M --get-server-output'
     if reverse:           cmd_str += ' -R'
     try:
         r = subprocess.run(['adb', 'shell', cmd_str],
@@ -254,13 +284,13 @@ def run_iperf_adb(server_ip, duration=5, protocol='tcp', reverse=False):
     except Exception as e:
         return {'error': f'ADB iperf3: {e}'}
 
-def run_iperf_local(server_ip, duration=5, protocol='tcp', reverse=False, interface=None):
+def run_iperf_local(server_ip, duration=5, protocol='tcp', reverse=False, interface=None, udp_bw='50M'):
     """Run iperf3 locally on the Pi, optionally bound to a specific interface (e.g. wlan1)."""
     if not server_ip:
         return {'error': 'No server IP set'}
     cmd = ['iperf3', '-c', server_ip, '-t', str(duration), '-J']
-    if interface: cmd += ['--bind-dev', interface]
-    if protocol == 'udp': cmd += ['-u', '-b', '0']
+    if interface:         cmd += ['--bind-dev', interface]
+    if protocol == 'udp': cmd += ['-u', '-b', udp_bw, '--get-server-output']
     if reverse:           cmd += ['-R']
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=duration + 20)
@@ -273,13 +303,13 @@ def run_iperf_local(server_ip, duration=5, protocol='tcp', reverse=False, interf
     except Exception as e:
         return {'error': str(e)}
 
-def run_iperf_dut(server_ip, duration=5, protocol='tcp', reverse=False):
+def run_iperf_dut(server_ip, duration=5, protocol='tcp', reverse=False, udp_bw='50M'):
     """Dispatch iperf3 to the correct DUT based on dut_config['mode']."""
     with dut_lock:
         mode  = dut_config['mode']
         iface = dut_config['usb_interface']
     if mode == 'usb_wifi':
-        return run_iperf_local(server_ip, duration, protocol, reverse, interface=iface)
+        return run_iperf_local(server_ip, duration, protocol, reverse, interface=iface, udp_bw=udp_bw)
     else:  # phone (ADB)
         return run_iperf_adb(server_ip, duration, protocol, reverse)
 
@@ -654,7 +684,19 @@ td{padding:6px 8px;border-bottom:1px solid #21262d;}
   <div class="row">
     <div><label>iPerf3 Server IP</label><input type="text" id="srv-ip" placeholder="192.168.1.x"></div>
     <div><label>Test Duration (s)</label><input type="number" id="ip-dur" value="5" min="2" max="30"></div>
+    <div><label>UDP Target Bandwidth</label>
+      <select id="udp-bw" style="width:110px">
+        <option value="20M">20 Mbps</option>
+        <option value="50M" selected>50 Mbps</option>
+        <option value="100M">100 Mbps</option>
+        <option value="200M">200 Mbps</option>
+        <option value="500M">500 Mbps</option>
+      </select>
+    </div>
   </div>
+  <p style="font-size:.78rem;color:var(--dim);margin-top:6px">
+    UDP target = what the sender aims for. Jitter &amp; packet loss are measured at the receiver (actual WiFi quality).
+  </p>
   <div style="margin-top:10px;">
     <label style="margin-bottom:6px;display:block">Tests to run at each point</label>
     <div class="chk-row">
@@ -902,6 +944,7 @@ async function measurePoint(){
   const payload={px_pct:pendX,py_pct:pendY,
     server_ip:document.getElementById('srv-ip').value,
     iperf_dur:parseInt(document.getElementById('ip-dur').value)||5,
+    udp_bw:document.getElementById('udp-bw').value||'50M',
     run_tcpdl:document.getElementById('chk-tcpdl').checked,
     run_tcpul:document.getElementById('chk-tcpul').checked,
     run_udpdl:document.getElementById('chk-udpdl').checked,
@@ -1077,6 +1120,7 @@ def api_measure_point():
     py_pct     = float(data.get("py_pct", 0))
     server_ip  = data.get("server_ip", "").strip()
     iperf_dur  = int(data.get("iperf_dur", 5))
+    udp_bw     = data.get("udp_bw", "50M")
     run_tcpdl  = data.get("run_tcpdl", True)
     run_tcpul  = data.get("run_tcpul", True)
     run_udpdl  = data.get("run_udpdl", True)
@@ -1084,7 +1128,8 @@ def api_measure_point():
     run_wifi   = data.get("run_wifi",  True)
 
     pt = {"px_pct": round(px_pct,2), "py_pct": round(py_pct,2),
-          "timestamp": datetime.datetime.now().isoformat(timespec='seconds')}
+          "timestamp": datetime.datetime.now().isoformat(timespec='seconds'),
+          "udp_target_bw": udp_bw}
 
     if run_wifi:
         wifi, cell = get_wifi_dut()
@@ -1100,14 +1145,18 @@ def api_measure_point():
             r = run_iperf_dut(server_ip, iperf_dur, 'tcp', reverse=False)
             pt['tcp_ul_mbps'] = r.get('mbps')
         if run_udpdl:
-            r = run_iperf_dut(server_ip, iperf_dur, 'udp', reverse=True)
-            pt['udp_dl_mbps']  = r.get('mbps')
-            pt['jitter_ms']    = r.get('jitter_ms')
-            pt['lost_packets'] = r.get('lost_packets')
-            pt['lost_percent'] = r.get('lost_percent')
+            r = run_iperf_dut(server_ip, iperf_dur, 'udp', reverse=True, udp_bw=udp_bw)
+            pt['udp_dl_mbps']     = r.get('mbps')
+            pt['udp_dl_sent_mbps']= r.get('sent_mbps')
+            pt['jitter_ms']       = r.get('jitter_ms')
+            pt['lost_packets']    = r.get('lost_packets')
+            pt['lost_percent']    = r.get('lost_percent')
         if run_udpul:
-            r = run_iperf_dut(server_ip, iperf_dur, 'udp', reverse=False)
-            pt['udp_ul_mbps']  = r.get('mbps')
+            r = run_iperf_dut(server_ip, iperf_dur, 'udp', reverse=False, udp_bw=udp_bw)
+            pt['udp_ul_mbps']     = r.get('mbps')
+            pt['udp_ul_sent_mbps']= r.get('sent_mbps')
+            pt['udp_ul_jitter_ms']    = r.get('jitter_ms')
+            pt['udp_ul_lost_percent'] = r.get('lost_percent')
 
     with survey_lock:
         survey["points"].append(pt)
