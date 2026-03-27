@@ -362,13 +362,15 @@ def generate_pdf(points, floorplan_path, heatmaps):
 
     # Cover page
     pdf.add_page()
-    pdf.set_fill_color(26, 54, 96); pdf.rect(0, 0, 210, 55, 'F')
-    pdf.set_font('Helvetica', 'B', 22); pdf.set_text_color(255,255,255)
-    pdf.set_xy(10, 12); pdf.cell(0, 12, 'WiFi / 5G Survey Report', align='C')
+    pdf.set_fill_color(26, 54, 96); pdf.rect(0, 0, 210, 65, 'F')
+    pdf.set_font('Helvetica', 'B', 28); pdf.set_text_color(255,255,255)
+    pdf.set_xy(10, 10); pdf.cell(0, 14, 'Robomap', align='C')
+    pdf.set_font('Helvetica', 'B', 16)
+    pdf.set_xy(10, 26); pdf.cell(0, 10, 'WiFi / 5G Survey Report', align='C')
     pdf.set_font('Helvetica', '', 11)
-    pdf.set_xy(10, 30); pdf.cell(0, 8, datetime.datetime.now().strftime('Generated: %Y-%m-%d  %H:%M'), align='C')
-    pdf.set_xy(10, 40); pdf.cell(0, 8, f"Survey points: {len(points)}", align='C')
-    pdf.set_text_color(0,0,0); pdf.set_xy(10, 62)
+    pdf.set_xy(10, 40); pdf.cell(0, 8, datetime.datetime.now().strftime('Generated: %Y-%m-%d  %H:%M'), align='C')
+    pdf.set_xy(10, 50); pdf.cell(0, 8, f"Survey points: {len(points)}", align='C')
+    pdf.set_text_color(0,0,0); pdf.set_xy(10, 74)
 
     def col_avg(k):
         v = [p[k] for p in points if p.get(k) is not None]
@@ -692,7 +694,7 @@ td{padding:6px 8px;border-bottom:1px solid #21262d;}
   <div class="card" style="overflow-x:auto"><table>
     <thead><tr><th>#</th><th>RSSI</th><th>SSID / BSSID</th>
       <th>TCP&#8595; Mbps</th><th>TCP&#8593; Mbps</th><th>UDP&#8595; Mbps</th>
-      <th>Jitter ms</th><th>Loss %</th></tr></thead>
+      <th>Jitter ms</th><th>Loss %</th><th></th></tr></thead>
     <tbody id="pts-tbody"></tbody>
   </table></div>
 </div>
@@ -924,15 +926,26 @@ function renderPts(){
   const tb=document.getElementById('pts-tbody');tb.innerHTML='';
   survPts.forEach((p,i)=>{
     const tr=document.createElement('tr');
-    tr.innerHTML='<td>'+(i+1)+'</td><td>'+(p.rssi_dbm!=null?p.rssi_dbm+' dBm':'--')+'</td>'
+    tr.innerHTML='<td>'+(i+1)+'</td>'
+      +'<td>'+(p.rssi_dbm!=null?p.rssi_dbm+' dBm':'--')+'</td>'
       +'<td><span style="color:var(--cyan)">'+(p.ssid||'--')+'</span><br><span style="color:var(--dim);font-size:.75rem">'+(p.bssid||'--')+'</span></td>'
       +'<td>'+(p.tcp_dl_mbps!=null?p.tcp_dl_mbps:'--')+'</td>'
       +'<td>'+(p.tcp_ul_mbps!=null?p.tcp_ul_mbps:'--')+'</td>'
       +'<td>'+(p.udp_dl_mbps!=null?p.udp_dl_mbps:'--')+'</td>'
       +'<td>'+(p.jitter_ms!=null?p.jitter_ms:'--')+'</td>'
-      +'<td>'+(p.lost_percent!=null?p.lost_percent:'--')+'</td>';
+      +'<td>'+(p.lost_percent!=null?p.lost_percent:'--')+'</td>'
+      +'<td><button onclick="deletePoint('+i+')" style="padding:3px 10px;font-size:.75rem;background:var(--red);color:#fff;border:none;border-radius:4px;cursor:pointer">Del</button></td>';
     tb.appendChild(tr);
   });
+}
+async function deletePoint(i){
+  if(!confirm('Delete point '+(i+1)+'? This cannot be undone.'))return;
+  const r=await fetch('/api/delete_point',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({index:i})});
+  const d=await r.json();
+  survPts=d.points||[];
+  redraw();renderPts();
+  if(!survPts.length)document.getElementById('pts-sec').style.display='none';
 }
 async function loadSurveyState(){
   try{const r=await fetch('/api/survey_state');const d=await r.json();
@@ -1114,6 +1127,24 @@ def api_measure_point():
 def api_clear_survey():
     with survey_lock: survey["points"] = []
     return jsonify({"status":"cleared"})
+
+@app.route("/api/delete_point", methods=["POST"])
+def api_delete_point():
+    data  = request.get_json(force=True) or {}
+    index = int(data.get("index", -1))
+    with survey_lock:
+        if 0 <= index < len(survey["points"]):
+            survey["points"].pop(index)
+        pts = list(survey["points"])
+    # Rewrite CSV
+    csv_path = os.path.join(LOG_DIR, "survey_points.csv")
+    fields   = ['timestamp','px_pct','py_pct','bssid','ssid','rssi_dbm','tx_mbps','rx_mbps',
+                'tcp_dl_mbps','tcp_ul_mbps','udp_dl_mbps','udp_ul_mbps',
+                'jitter_ms','lost_packets','lost_percent','nr_rsrp','lte_rsrp']
+    with open(csv_path,'w',newline='') as cf:
+        w = csv.DictWriter(cf, fieldnames=fields, extrasaction='ignore')
+        w.writeheader(); w.writerows(pts)
+    return jsonify({"points": pts})
 
 @app.route("/api/get_dut")
 def api_get_dut():
