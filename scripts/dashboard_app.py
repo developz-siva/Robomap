@@ -23,7 +23,17 @@ import subprocess, re, json, csv, time, os, glob, threading, datetime, io
 import base64, argparse, tempfile
 from flask import Flask, jsonify, request, send_file, render_template_string
 
+# Set matplotlib backend ONCE at module level before any other matplotlib import
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+matplotlib_lock = threading.Lock()   # matplotlib is not thread-safe
+
 app      = Flask(__name__)
+
+# ── Report job state (background PDF generation) ────────────────────────────────
+report_job = {"running": False, "path": None, "error": None, "progress": ""}
+report_lock = threading.Lock()
 
 # ── Config ─────────────────────────────────────────────────────────────────────
 LOG_DIR       = "/home/admin/survey_logs/"
@@ -286,9 +296,7 @@ def get_wifi_dut():
 # ── Heatmap generation ─────────────────────────────────────────────────────────
 def generate_heatmap_img(points, metric, floorplan_path, radius=30):
     try:
-        import numpy as np, matplotlib
-        matplotlib.use('Agg')
-        import matplotlib.pyplot as plt
+        import numpy as np
         from scipy.interpolate import RBFInterpolator
         from PIL import Image
     except ImportError as e:
@@ -316,30 +324,31 @@ def generate_heatmap_img(points, metric, floorplan_path, radius=30):
     Zi  = rbf(np.column_stack([Xi.ravel(), Yi.ravel()])).reshape(res, res)
 
     dpi = 96
-    fig, ax = plt.subplots(figsize=(w/dpi, h/dpi), dpi=dpi)
-    fig.subplots_adjust(0, 0, 1, 1);  ax.axis('off')
-    ax.imshow(img, extent=[0, 100, 100, 0], aspect='auto')
+    with matplotlib_lock:
+        fig, ax = plt.subplots(figsize=(w/dpi, h/dpi), dpi=dpi)
+        fig.subplots_adjust(0, 0, 1, 1);  ax.axis('off')
+        ax.imshow(img, extent=[0, 100, 100, 0], aspect='auto')
 
-    rev_cmap = metric in ('jitter_ms', 'lost_percent', 'lost_packets')
-    cmap = 'RdYlGn_r' if rev_cmap else 'RdYlGn'
-    im   = ax.imshow(Zi, extent=[0, 100, 100, 0], alpha=0.55, cmap=cmap,
-                     vmin=float(np.percentile(vals, 5)),
-                     vmax=float(np.percentile(vals, 95)),
-                     aspect='auto', origin='upper')
+        rev_cmap = metric in ('jitter_ms', 'lost_percent', 'lost_packets')
+        cmap = 'RdYlGn_r' if rev_cmap else 'RdYlGn'
+        im   = ax.imshow(Zi, extent=[0, 100, 100, 0], alpha=0.55, cmap=cmap,
+                         vmin=float(np.percentile(vals, 5)),
+                         vmax=float(np.percentile(vals, 95)),
+                         aspect='auto', origin='upper')
 
-    ax.scatter(xs, ys, c='white', s=70, zorder=5, edgecolors='black', linewidths=1.5)
-    for i, p in enumerate(valid):
-        ax.annotate(f"{p[metric]:.0f}", (xs[i], ys[i]),
-                    xytext=(5, 5), textcoords='offset points',
-                    fontsize=8, color='white', fontweight='bold',
-                    bbox=dict(boxstyle='round,pad=0.15', facecolor='#000000aa', alpha=0.7))
+        ax.scatter(xs, ys, c='white', s=70, zorder=5, edgecolors='black', linewidths=1.5)
+        for i, p in enumerate(valid):
+            ax.annotate(f"{p[metric]:.0f}", (xs[i], ys[i]),
+                        xytext=(5, 5), textcoords='offset points',
+                        fontsize=8, color='white', fontweight='bold',
+                        bbox=dict(boxstyle='round,pad=0.15', facecolor='#000000aa', alpha=0.7))
 
-    plt.colorbar(im, ax=ax, fraction=0.03, pad=0.01,
-                 label=METRIC_LABELS.get(metric, metric))
+        plt.colorbar(im, ax=ax, fraction=0.03, pad=0.01,
+                     label=METRIC_LABELS.get(metric, metric))
 
-    buf = io.BytesIO()
-    fig.savefig(buf, format='png', dpi=dpi, bbox_inches='tight')
-    buf.seek(0);  plt.close(fig)
+        buf = io.BytesIO()
+        fig.savefig(buf, format='png', dpi=dpi, bbox_inches='tight')
+        buf.seek(0);  plt.close(fig)
     return base64.b64encode(buf.read()).decode(), None
 
 # ── PDF report ─────────────────────────────────────────────────────────────────
@@ -948,6 +957,7 @@ async function genHeatmap(){
   document.getElementById('hm-img').src='data:image/png;base64,'+d.b64;
   document.getElementById('hm-img-wrap').style.display='block';
 }
+let reportPollTimer=null;
 async function genReport(){
   const metrics=[];
   if(document.getElementById('rpt-rssi').checked)  metrics.push('rssi_dbm');
@@ -955,11 +965,27 @@ async function genReport(){
   if(document.getElementById('rpt-tcpul').checked) metrics.push('tcp_ul_mbps');
   if(document.getElementById('rpt-udpdl').checked) metrics.push('udp_dl_mbps');
   if(document.getElementById('rpt-jitter').checked)metrics.push('jitter_ms');
-  document.getElementById('rpt-status').textContent='Building heatmaps and generating PDF...';
+  if(!metrics.length){document.getElementById('rpt-status').textContent='Select at least one metric.';return;}
+  document.getElementById('rpt-status').textContent='Starting report generation...';
   const r=await fetch('/api/generate_report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({metrics})});
   const d=await r.json();
   if(d.error){document.getElementById('rpt-status').textContent='Error: '+d.error;return;}
-  document.getElementById('rpt-status').innerHTML='Report ready -- <a href="/api/download_report?path='+encodeURIComponent(d.path)+'" target="_blank" style="color:var(--blue)">Download PDF</a>';
+  // Poll status every 2 seconds
+  if(reportPollTimer) clearInterval(reportPollTimer);
+  reportPollTimer=setInterval(async()=>{
+    const s=await(await fetch('/api/report_status')).json();
+    if(s.error){
+      document.getElementById('rpt-status').textContent='Error: '+s.error;
+      clearInterval(reportPollTimer);
+    } else if(!s.running && s.path){
+      document.getElementById('rpt-status').innerHTML=
+        '✅ Report ready &mdash; <a href="/api/download_report?path='+encodeURIComponent(s.path)+
+        '" target="_blank" style="color:var(--blue);font-weight:600">Download PDF</a>';
+      clearInterval(reportPollTimer);
+    } else {
+      document.getElementById('rpt-status').textContent='⏳ '+( s.progress||'Working...');
+    }
+  },2000);
 }
 </script>
 </body>
@@ -1127,20 +1153,52 @@ def api_generate_heatmap():
     if err: return jsonify({"error": err}), 400
     return jsonify({"b64": b64, "metric": metric})
 
+def _report_worker(metrics, pts, fp):
+    """Background thread: generate heatmaps + PDF without blocking Flask."""
+    with report_lock:
+        report_job["running"] = True
+        report_job["path"]    = None
+        report_job["error"]   = None
+    try:
+        heatmaps = {}
+        for i, m in enumerate(metrics):
+            with report_lock:
+                report_job["progress"] = f"Generating heatmap {i+1}/{len(metrics)}: {m}"
+            b64, _ = generate_heatmap_img(pts, m, fp, 30)
+            if b64: heatmaps[m] = b64
+        with report_lock:
+            report_job["progress"] = "Building PDF..."
+        path, err = generate_pdf(pts, fp, heatmaps)
+        with report_lock:
+            if err:
+                report_job["error"] = err
+            else:
+                report_job["path"]     = path
+                report_job["progress"] = "Done"
+    except Exception as e:
+        with report_lock:
+            report_job["error"] = str(e)
+    finally:
+        with report_lock:
+            report_job["running"] = False
+
 @app.route("/api/generate_report", methods=["POST"])
 def api_generate_report():
+    with report_lock:
+        if report_job["running"]:
+            return jsonify({"error": "Report already generating"}), 409
     data    = request.get_json(force=True) or {}
     metrics = data.get("metrics", ["rssi_dbm","tcp_dl_mbps","tcp_ul_mbps"])
     with survey_lock:
         pts = list(survey["points"])
         fp  = survey["floorplan_path"]
-    heatmaps = {}
-    for m in metrics:
-        b64, _ = generate_heatmap_img(pts, m, fp, 30)
-        if b64: heatmaps[m] = b64
-    path, err = generate_pdf(pts, fp, heatmaps)
-    if err: return jsonify({"error": err}), 500
-    return jsonify({"path": path})
+    threading.Thread(target=_report_worker, args=(metrics, pts, fp), daemon=True).start()
+    return jsonify({"status": "started", "message": f"Generating report for {len(metrics)} metrics..."})
+
+@app.route("/api/report_status")
+def api_report_status():
+    with report_lock:
+        return jsonify(dict(report_job))
 
 @app.route("/api/download_report")
 def api_download_report():
