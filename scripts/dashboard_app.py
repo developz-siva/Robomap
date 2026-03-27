@@ -423,10 +423,10 @@ def generate_pdf(points, floorplan_path, heatmaps):
             fl = i%2==1
             pdf.set_fill_color(240,245,255) if fl else pdf.set_fill_color(255,255,255)
             row = [str(i+1),
-                   str(p.get('rssi_dbm') or '—'), str(p.get('tx_mbps') or '—'),
-                   str(p.get('tcp_dl_mbps') or '—'), str(p.get('tcp_ul_mbps') or '—'),
-                   str(p.get('udp_dl_mbps') or '—'), str(p.get('jitter_ms') or '—'),
-                   str(p.get('lost_percent') or '—'), str(p.get('ssid') or '—')]
+                   str(p.get('rssi_dbm') or '-'), str(p.get('tx_mbps') or '-'),
+                   str(p.get('tcp_dl_mbps') or '-'), str(p.get('tcp_ul_mbps') or '-'),
+                   str(p.get('udp_dl_mbps') or '-'), str(p.get('jitter_ms') or '-'),
+                   str(p.get('lost_percent') or '-'), str(p.get('ssid') or '-')]
             for val,w in zip(row,widths): pdf.cell(w,6,val,border=1,fill=fl)
             pdf.ln()
 
