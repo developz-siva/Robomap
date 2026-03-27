@@ -20,10 +20,10 @@ No SDP / advertise_service needed — binds directly to RFCOMM channel 1.
 """
 
 import bluetooth
-import socket as _socket
 import sys
 import time
 import os
+import sys
 
 # Add scripts dir to path so motor_ctrl imports correctly
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -50,7 +50,7 @@ COMMAND_MAP = {
 
 def serve():
     server_sock = bluetooth.BluetoothSocket(bluetooth.RFCOMM)
-    server_sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    import socket; server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
     try:
         server_sock.bind(("", RFCOMM_CHANNEL))
