@@ -73,6 +73,49 @@ dut_config = {
 }
 dut_lock = threading.Lock()
 
+# ── Robot control state ──────────────────────────────────────────────────────────
+robot_state = {
+    "mode":          "dashboard",  # dashboard | keyboard | bluetooth | auto_grid
+    "auto_pos":      False,        # sensor-based auto floor-plan placement
+    "position":      {"x": 0.0, "y": 0.0, "heading": 0.0},
+    "grid_running":  False,
+    "grid_progress": "",
+    "grid_cancel":   False,
+}
+robot_lock = threading.Lock()
+
+# Lazy motor import — only works on Pi with Adeept HAT wiring
+_motor_mod = None
+_motor_err = None
+def _get_motor():
+    global _motor_mod, _motor_err
+    if _motor_mod is not None:
+        return _motor_mod, None
+    if _motor_err:
+        return None, _motor_err
+    try:
+        import importlib.util
+        _dir = os.path.dirname(os.path.abspath(__file__))
+        spec = importlib.util.spec_from_file_location(
+            "motor_ctrl", os.path.join(_dir, "motor_ctrl.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _motor_mod = mod
+        return _motor_mod, None
+    except Exception as e:
+        _motor_err = str(e)
+        return None, _motor_err
+
+_MOTOR_CMDS = {
+    'fwd':   lambda m, s: m.forward(s),
+    'back':  lambda m, s: m.backward(s),
+    'left':  lambda m, s: m.strafe_left(s),
+    'right': lambda m, s: m.strafe_right(s),
+    'rotl':  lambda m, s: m.turn_left(s),
+    'rotr':  lambda m, s: m.turn_right(s),
+    'stop':  lambda m, s: m.stop(),
+}
+
 METRIC_LABELS = {
     "rssi_dbm":     "Signal Strength (dBm)",
     "tx_mbps":      "TX Speed (Mbps)",
@@ -575,6 +618,17 @@ td{padding:6px 8px;border-bottom:1px solid #21262d;}
 .chk-row{display:flex;flex-wrap:wrap;gap:12px;margin-top:6px;}
 .chk-row label{display:flex;align-items:center;gap:6px;font-size:.85rem;color:var(--text);cursor:pointer;}
 .sec{color:var(--white);font-size:1rem;font-weight:600;margin:16px 0 10px;}
+/* Robot tab */
+.dpad{display:grid;grid-template-columns:repeat(3,58px);grid-template-rows:repeat(3,58px);gap:6px;margin:14px auto;width:fit-content;}
+.dpad button{width:58px;height:58px;font-size:1.5rem;border-radius:8px;background:#21262d;border:1px solid var(--border);color:var(--text);cursor:pointer;transition:background .1s;user-select:none;}
+.dpad button:active,.dpad button.held{background:var(--blue);color:#000;}
+.dpad .dcenter{font-size:1.1rem;background:var(--red);color:#fff;border-color:var(--red);}
+.radio-row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px;}
+.radio-row label{display:flex;align-items:center;gap:6px;padding:8px 14px;border:1px solid var(--border);border-radius:6px;cursor:pointer;font-size:.85rem;color:var(--dim);}
+.radio-row label:has(input:checked){border-color:var(--blue);color:var(--white);background:#0d1f33;}
+.info-box{background:#0d1117;border:1px solid var(--border);border-radius:6px;padding:12px;font-size:.83rem;color:var(--dim);line-height:1.8;}
+.info-box code{color:var(--cyan);font-family:monospace;}
+.speed-row{display:flex;align-items:center;gap:10px;margin-bottom:4px;}
 </style>
 </head>
 <body>
@@ -585,6 +639,7 @@ td{padding:6px 8px;border-bottom:1px solid #21262d;}
   <button class="tab-btn active" onclick="showTab('live',this)">&#128246; Live</button>
   <button class="tab-btn"        onclick="showTab('survey',this)">&#128205; Survey</button>
   <button class="tab-btn"        onclick="showTab('heatmap',this)">&#128506; Heatmap</button>
+  <button class="tab-btn"        onclick="showTab('robot',this)">&#129302; Robot</button>
 </div>
 
 <!-- LIVE TAB -->
@@ -791,6 +846,112 @@ td{padding:6px 8px;border-bottom:1px solid #21262d;}
   <div id="rpt-status" style="margin-top:10px;font-size:.85rem;color:var(--dim)"></div>
 </div>
 </div>
+
+<!-- ROBOT TAB -->
+<div id="tab-robot" class="tab-pane">
+
+<div class="ctrl">
+  <h2>&#129302; Robot Control Mode</h2>
+  <div class="radio-row">
+    <label><input type="radio" name="robot-mode" value="dashboard" checked onchange="setRobotMode(this.value)">&#128377; Dashboard D-pad</label>
+    <label><input type="radio" name="robot-mode" value="keyboard"  onchange="setRobotMode(this.value)">&#9000; Keyboard SSH</label>
+    <label><input type="radio" name="robot-mode" value="bluetooth" onchange="setRobotMode(this.value)">&#128268; Bluetooth</label>
+    <label><input type="radio" name="robot-mode" value="auto_grid" onchange="setRobotMode(this.value)">&#127922; Auto Grid Survey</label>
+  </div>
+</div>
+
+<!-- Dashboard D-pad panel -->
+<div id="robot-panel-dashboard" class="ctrl">
+  <h2>&#128377; D-pad Control</h2>
+  <p style="font-size:.82rem;color:var(--dim)">Hold a button to move. Robot stops on release.</p>
+  <div class="speed-row" style="margin-top:10px">
+    <label style="margin:0">Speed</label>
+    <input type="range" id="robot-speed" min="0.2" max="1.0" value="0.6" step="0.05"
+           style="width:140px;accent-color:var(--blue)"
+           oninput="document.getElementById('robot-speed-lbl').textContent=parseFloat(this.value).toFixed(2)">
+    <span id="robot-speed-lbl" style="color:var(--cyan);font-size:.85rem;min-width:28px">0.60</span>
+  </div>
+  <div class="dpad">
+    <div></div>
+    <button onmousedown="startCmd('fwd')"  onmouseup="releaseCmd()" ontouchstart="startCmd('fwd')"  ontouchend="releaseCmd()" title="Forward">&#8593;</button>
+    <div></div>
+    <button onmousedown="startCmd('left')" onmouseup="releaseCmd()" ontouchstart="startCmd('left')" ontouchend="releaseCmd()" title="Strafe Left">&#8592;</button>
+    <button class="dcenter" onmousedown="sendCmd('stop')" ontouchstart="sendCmd('stop')" title="Stop">&#9632;</button>
+    <button onmousedown="startCmd('right')" onmouseup="releaseCmd()" ontouchstart="startCmd('right')" ontouchend="releaseCmd()" title="Strafe Right">&#8594;</button>
+    <button onmousedown="startCmd('rotl')" onmouseup="releaseCmd()" ontouchstart="startCmd('rotl')" ontouchend="releaseCmd()" title="Rotate CCW">&#8635;</button>
+    <button onmousedown="startCmd('back')" onmouseup="releaseCmd()" ontouchstart="startCmd('back')" ontouchend="releaseCmd()" title="Backward">&#8595;</button>
+    <button onmousedown="startCmd('rotr')" onmouseup="releaseCmd()" ontouchstart="startCmd('rotr')" ontouchend="releaseCmd()" title="Rotate CW">&#8634;</button>
+  </div>
+  <div id="robot-cmd-status" style="text-align:center;font-size:.82rem;color:var(--dim);margin-top:2px">Idle</div>
+  <div id="robot-motor-err" style="color:var(--red);font-size:.82rem;margin-top:8px;display:none"></div>
+</div>
+
+<!-- Keyboard SSH panel -->
+<div id="robot-panel-keyboard" class="ctrl" style="display:none">
+  <h2>&#9000; Keyboard Control via SSH</h2>
+  <div class="info-box">
+    SSH into the Pi, then run:<br>
+    <code>cd ~/Robomap/scripts</code><br>
+    <code>sudo ~/.venv/bin/python3 bt_controller.py</code><br><br>
+    Use <strong>W A S D</strong> or arrow keys to drive &mdash; <strong>Q</strong> to quit.
+  </div>
+</div>
+
+<!-- Bluetooth panel -->
+<div id="robot-panel-bluetooth" class="ctrl" style="display:none">
+  <h2>&#128268; Bluetooth (BlueDot)</h2>
+  <div class="info-box">
+    On the Pi, run:<br>
+    <code>sudo ~/.venv/bin/python3 ~/Robomap/scripts/bluedot_ctrl.py</code><br><br>
+    Open <strong>BlueDot</strong> on your Android and connect to the Pi's Bluetooth.<br>
+    Touch the blue dot: top = forward, bottom = back, sides = turn.
+  </div>
+</div>
+
+<!-- Auto Grid Survey panel -->
+<div id="robot-panel-auto_grid" class="ctrl" style="display:none">
+  <h2>&#127922; Autonomous Grid Survey</h2>
+  <p style="font-size:.82rem;color:var(--dim);margin-bottom:12px">
+    The robot drives a snake-pattern grid and takes a measurement at each intersection.
+    Upload the floor plan and set the iPerf3 server in the Survey tab first.
+  </p>
+  <div class="row">
+    <div><label>Columns</label><input type="number" id="grid-cols" value="3" min="1" max="10" style="width:80px"></div>
+    <div><label>Rows</label><input type="number" id="grid-rows" value="3" min="1" max="10" style="width:80px"></div>
+    <div><label>Step time (s)</label><input type="number" id="grid-step" value="0.8" min="0.2" max="5" step="0.1" style="width:90px"></div>
+    <div><label>iPerf3 server IP</label><input type="text" id="grid-srv-ip" placeholder="192.168.1.x" style="width:160px"></div>
+  </div>
+  <div class="row" style="margin-top:12px">
+    <button class="bg" onclick="startGrid()">&#9654; Start Grid Survey</button>
+    <button class="br" onclick="stopGrid()">&#9632; Stop</button>
+  </div>
+  <div id="grid-status" style="margin-top:10px;font-size:.85rem;color:var(--dim)"></div>
+</div>
+
+<!-- Sensor Position Tracking -->
+<div class="ctrl" style="margin-top:4px">
+  <h2>&#128204; Sensor Position Tracking</h2>
+  <div class="row" style="margin-bottom:10px">
+    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text)">
+      <input type="checkbox" id="auto-pos-chk" onchange="setAutoPos(this.checked)">
+      Auto-place survey markers using robot position (requires sensor_ctrl.py)
+    </label>
+  </div>
+  <div style="font-size:.82rem;color:var(--dim);margin-bottom:10px">
+    When enabled, clicking &ldquo;Measure at this point&rdquo; in the Survey tab places the marker
+    at the robot&rsquo;s current estimated X/Y position from the onboard sensors.
+  </div>
+  <div id="pos-display" style="font-size:.85rem;color:var(--cyan);margin-bottom:6px">
+    Position &mdash; X: <strong id="pos-x">0.00</strong> m &nbsp;
+    Y: <strong id="pos-y">0.00</strong> m &nbsp;
+    Heading: <strong id="pos-hdg">0.0</strong>&deg;
+  </div>
+  <div style="font-size:.78rem;color:var(--dim)">
+    Run sensor daemon on Pi: <code style="color:var(--cyan)">sudo ~/.venv/bin/python3 ~/Robomap/scripts/sensor_ctrl.py</code>
+  </div>
+</div>
+
+</div><!-- end tab-robot -->
 
 <script>
 function showTab(name,btn){
@@ -1013,6 +1174,76 @@ async function genHeatmap(){
   document.getElementById('hm-img').src='data:image/png;base64,'+d.b64;
   document.getElementById('hm-img-wrap').style.display='block';
 }
+// ── Robot Control ──────────────────────────────────────────────────────────────
+function setRobotMode(mode){
+  ['dashboard','keyboard','bluetooth','auto_grid'].forEach(m=>{
+    const p=document.getElementById('robot-panel-'+m);
+    if(p) p.style.display=(m===mode)?'':'none';
+  });
+  fetch('/api/robot/mode',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({mode})}).catch(()=>{});
+}
+async function sendCmd(cmd){
+  const speed=parseFloat(document.getElementById('robot-speed').value)||0.6;
+  const errEl=document.getElementById('robot-motor-err');
+  const stEl =document.getElementById('robot-cmd-status');
+  try{
+    const r=await fetch('/api/robot/command',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd,speed})});
+    const d=await r.json();
+    if(d.error){errEl.style.display='';errEl.textContent='Motor error: '+d.error;stEl.textContent='Error';}
+    else{errEl.style.display='none';stEl.textContent=(cmd==='stop'?'Stopped':'Moving: '+cmd);}
+  }catch(e){errEl.style.display='';errEl.textContent='Request failed: '+e;}
+}
+let _held=false;
+function startCmd(cmd){_held=true;sendCmd(cmd);}
+function releaseCmd(){if(_held){_held=false;sendCmd('stop');}}
+document.addEventListener('mouseup',()=>{if(_held)releaseCmd();});
+document.addEventListener('touchend',()=>{if(_held)releaseCmd();});
+
+// Grid survey
+let gridPollTimer=null;
+async function startGrid(){
+  const cols=Math.max(1,parseInt(document.getElementById('grid-cols').value)||3);
+  const rows=Math.max(1,parseInt(document.getElementById('grid-rows').value)||3);
+  const step_dur=parseFloat(document.getElementById('grid-step').value)||0.8;
+  const server_ip=document.getElementById('grid-srv-ip').value.trim();
+  document.getElementById('grid-status').textContent='Starting...';
+  const r=await fetch('/api/robot/start_grid',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({cols,rows,step_dur,server_ip,run_tcpdl:true,run_tcpul:true,run_wifi:true})});
+  const d=await r.json();
+  if(d.error){document.getElementById('grid-status').textContent='Error: '+d.error;return;}
+  if(gridPollTimer)clearInterval(gridPollTimer);
+  gridPollTimer=setInterval(pollGridStatus,2000);
+}
+async function stopGrid(){
+  await fetch('/api/robot/stop_grid',{method:'POST'});
+  document.getElementById('grid-status').textContent='Stop requested...';
+}
+async function pollGridStatus(){
+  try{const r=await fetch('/api/robot/grid_status');const d=await r.json();
+    document.getElementById('grid-status').textContent=(d.running?'&#9654; ':'')+(d.progress||'');
+    if(!d.running&&gridPollTimer){clearInterval(gridPollTimer);gridPollTimer=null;}
+  }catch(e){}
+}
+
+// Position tracking
+let posTrackTimer=null;
+async function setAutoPos(enabled){
+  await fetch('/api/robot/mode',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({auto_pos:enabled})}).catch(()=>{});
+  if(enabled){if(!posTrackTimer)posTrackTimer=setInterval(updatePos,1000);}
+  else{if(posTrackTimer){clearInterval(posTrackTimer);posTrackTimer=null;}}
+}
+async function updatePos(){
+  try{const r=await fetch('/api/robot/position');const d=await r.json();
+    document.getElementById('pos-x').textContent=(d.x||0).toFixed(2);
+    document.getElementById('pos-y').textContent=(d.y||0).toFixed(2);
+    document.getElementById('pos-hdg').textContent=(d.heading||0).toFixed(1);
+  }catch(e){}
+}
+
 let reportPollTimer=null;
 async function genReport(){
   const metrics=[];
@@ -1286,6 +1517,169 @@ def api_download_report():
     if not path or not os.path.exists(path): return "Not found", 404
     return send_file(path, as_attachment=True,
                      download_name=os.path.basename(path), mimetype="application/pdf")
+
+# ── Flask routes — Robot Control ────────────────────────────────────────────────
+@app.route("/api/robot/mode", methods=["GET", "POST"])
+def api_robot_mode():
+    if request.method == "GET":
+        with robot_lock:
+            return jsonify({"mode": robot_state["mode"], "auto_pos": robot_state["auto_pos"]})
+    data = request.get_json(force=True) or {}
+    with robot_lock:
+        if "mode"     in data: robot_state["mode"]     = data["mode"]
+        if "auto_pos" in data: robot_state["auto_pos"] = bool(data["auto_pos"])
+    with robot_lock:
+        return jsonify({"mode": robot_state["mode"], "auto_pos": robot_state["auto_pos"]})
+
+@app.route("/api/robot/command", methods=["POST"])
+def api_robot_command():
+    data  = request.get_json(force=True) or {}
+    cmd   = data.get("cmd", "stop")
+    speed = float(data.get("speed", 0.6))
+    speed = max(0.1, min(1.0, speed))
+    m, err = _get_motor()
+    if err:
+        return jsonify({"error": f"Motor not available: {err}"}), 503
+    fn = _MOTOR_CMDS.get(cmd)
+    if not fn:
+        return jsonify({"error": f"Unknown command: {cmd}"}), 400
+    try:
+        fn(m, speed)
+        return jsonify({"ok": True, "cmd": cmd})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/api/robot/position", methods=["GET", "POST"])
+def api_robot_position():
+    if request.method == "POST":
+        data = request.get_json(force=True) or {}
+        with robot_lock:
+            for k in ("x", "y", "heading"):
+                if k in data:
+                    robot_state["position"][k] = float(data[k])
+        with robot_lock:
+            return jsonify(dict(robot_state["position"]))
+    with robot_lock:
+        return jsonify(dict(robot_state["position"]))
+
+@app.route("/api/robot/grid_status")
+def api_robot_grid_status():
+    with robot_lock:
+        return jsonify({"running":  robot_state["grid_running"],
+                        "progress": robot_state["grid_progress"]})
+
+def _do_grid_measure(px_pct, py_pct, cfg):
+    """Take a survey measurement at (px_pct, py_pct) and append to survey.points."""
+    server_ip = cfg.get("server_ip", "").strip()
+    iperf_dur = int(cfg.get("iperf_dur", 5))
+    udp_bw    = cfg.get("udp_bw", "50M")
+    pt = {"px_pct": round(px_pct, 2), "py_pct": round(py_pct, 2),
+          "timestamp": datetime.datetime.now().isoformat(timespec='seconds'),
+          "udp_target_bw": udp_bw}
+    if cfg.get("run_wifi", True):
+        wifi, cell = get_wifi_dut()
+        pt.update({k: wifi.get(k) for k in ['bssid','ssid','rssi_dbm','tx_mbps','rx_mbps','band','wifi_std']})
+        pt.update({k: cell.get(k) for k in ['nr_rsrp','nr_rsrq','nr_sinr','lte_rsrp','lte_snr']})
+        if wifi.get('error'): pt['wifi_error'] = wifi['error']
+    if server_ip:
+        if cfg.get("run_tcpdl", True):
+            r = run_iperf_dut(server_ip, iperf_dur, 'tcp', reverse=True)
+            pt['tcp_dl_mbps'] = r.get('mbps')
+        if cfg.get("run_tcpul", True):
+            r = run_iperf_dut(server_ip, iperf_dur, 'tcp', reverse=False)
+            pt['tcp_ul_mbps'] = r.get('mbps')
+        if cfg.get("run_udpdl", False):
+            r = run_iperf_dut(server_ip, iperf_dur, 'udp', reverse=True, udp_bw=udp_bw)
+            pt['udp_dl_mbps'] = r.get('mbps')
+            pt['jitter_ms']   = r.get('jitter_ms')
+            pt['lost_percent']= r.get('lost_percent')
+    with survey_lock:
+        survey["points"].append(pt)
+        pts = list(survey["points"])
+    csv_path = os.path.join(LOG_DIR, "survey_points.csv")
+    fields   = ['timestamp','px_pct','py_pct','bssid','ssid','rssi_dbm','tx_mbps','rx_mbps',
+                'tcp_dl_mbps','tcp_ul_mbps','udp_dl_mbps','udp_ul_mbps',
+                'jitter_ms','lost_packets','lost_percent','nr_rsrp','lte_rsrp']
+    with open(csv_path, 'w', newline='') as cf:
+        w = csv.DictWriter(cf, fieldnames=fields, extrasaction='ignore')
+        w.writeheader(); w.writerows(pts)
+
+def _grid_survey_worker(cols, rows, step_dur, meas_cfg):
+    """Autonomous snake-pattern grid survey (runs in a background thread)."""
+    m, err = _get_motor()
+    if err:
+        with robot_lock:
+            robot_state["grid_progress"] = f"Motor error: {err}"
+            robot_state["grid_running"]  = False
+        return
+    total = cols * rows; done = 0
+    try:
+        for row in range(rows):
+            with robot_lock:
+                if robot_state["grid_cancel"]: break
+            col_range = range(cols) if row % 2 == 0 else range(cols-1, -1, -1)
+            for ci, col in enumerate(col_range):
+                with robot_lock:
+                    if robot_state["grid_cancel"]: break
+                    robot_state["grid_progress"] = f"Point {done+1}/{total} — row {row+1}, col {col+1}"
+                # Map grid (col, row) to floor-plan percentages
+                px_pct = (col / max(cols-1, 1)) * 100
+                py_pct = (row / max(rows-1, 1)) * 100
+                _do_grid_measure(px_pct, py_pct, meas_cfg)
+                done += 1
+                # Drive to next column unless we're at the end of this row
+                if ci < cols - 1:
+                    (m.strafe_right if row % 2 == 0 else m.strafe_left)(0.5)
+                    time.sleep(step_dur); m.stop(); time.sleep(0.3)
+            # Drive to next row
+            if row < rows - 1:
+                m.forward(0.5); time.sleep(step_dur); m.stop(); time.sleep(0.3)
+    except Exception as e:
+        with robot_lock:
+            robot_state["grid_progress"] = f"Error: {e}"
+    finally:
+        try: m.stop()
+        except Exception: pass
+        with robot_lock:
+            cancelled = robot_state["grid_cancel"]
+            robot_state["grid_running"] = False
+            robot_state["grid_cancel"]  = False
+            if "Error" not in robot_state["grid_progress"]:
+                robot_state["grid_progress"] = (
+                    "Cancelled." if cancelled
+                    else f"Complete — {done}/{total} points measured.")
+
+@app.route("/api/robot/start_grid", methods=["POST"])
+def api_robot_start_grid():
+    with robot_lock:
+        if robot_state["grid_running"]:
+            return jsonify({"error": "Grid survey already running"}), 409
+    data      = request.get_json(force=True) or {}
+    cols      = max(1, int(data.get("cols",  3)))
+    rows      = max(1, int(data.get("rows",  3)))
+    step_dur  = float(data.get("step_dur", 0.8))
+    meas_cfg  = {
+        "server_ip": data.get("server_ip", ""),
+        "iperf_dur": int(data.get("iperf_dur", 5)),
+        "run_tcpdl": data.get("run_tcpdl", True),
+        "run_tcpul": data.get("run_tcpul", True),
+        "run_udpdl": data.get("run_udpdl", False),
+        "udp_bw":    data.get("udp_bw",    "50M"),
+        "run_wifi":  data.get("run_wifi",  True),
+    }
+    with robot_lock:
+        robot_state["grid_running"]  = True
+        robot_state["grid_cancel"]   = False
+        robot_state["grid_progress"] = "Starting..."
+    threading.Thread(target=_grid_survey_worker,
+                     args=(cols, rows, step_dur, meas_cfg), daemon=True).start()
+    return jsonify({"status": "started", "cols": cols, "rows": rows})
+
+@app.route("/api/robot/stop_grid", methods=["POST"])
+def api_robot_stop_grid():
+    with robot_lock:
+        robot_state["grid_cancel"] = True
+    return jsonify({"status": "stopping"})
 
 # ── Entry point ─────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
