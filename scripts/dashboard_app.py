@@ -19,7 +19,7 @@ iPerf3 server (run on any LAN machine):
   iperf3 -s
 """
 
-import subprocess, re, json, csv, time, os, glob, threading, datetime, io
+import subprocess, re, json, csv, time, os, glob, threading, datetime, io, math
 import base64, argparse, tempfile
 from flask import Flask, jsonify, request, send_file, render_template_string
 
@@ -61,6 +61,9 @@ survey = {
     "points": [],
     "server_ip": "",
     "iperf_dur": 5,
+    "path": [],           # [{px_pct, py_pct, is_test_point}]
+    "fp_scale_w": 10.0,   # floor plan real-world width  (metres)
+    "fp_scale_h":  8.0,   # floor plan real-world height (metres)
 }
 survey_lock = threading.Lock()
 
@@ -75,12 +78,17 @@ dut_lock = threading.Lock()
 
 # ── Robot control state ──────────────────────────────────────────────────────────
 robot_state = {
-    "mode":          "dashboard",  # dashboard | keyboard | bluetooth | auto_grid
-    "auto_pos":      False,        # sensor-based auto floor-plan placement
-    "position":      {"x": 0.0, "y": 0.0, "heading": 0.0},
-    "grid_running":  False,
-    "grid_progress": "",
-    "grid_cancel":   False,
+    "mode":           "dashboard",  # dashboard | keyboard | bluetooth | auto_grid
+    "auto_pos":       False,        # sensor-based auto floor-plan placement
+    "position":       {"x": 0.0, "y": 0.0, "heading": 0.0},
+    "grid_running":   False,
+    "grid_progress":  "",
+    "grid_cancel":    False,
+    "path_running":   False,
+    "path_progress":  "",
+    "path_cancel":    False,
+    "path_done":      0,
+    "path_total":     0,
 }
 robot_lock = threading.Lock()
 
@@ -629,6 +637,10 @@ td{padding:6px 8px;border-bottom:1px solid #21262d;}
 .info-box{background:#0d1117;border:1px solid var(--border);border-radius:6px;padding:12px;font-size:.83rem;color:var(--dim);line-height:1.8;}
 .info-box code{color:var(--cyan);font-family:monospace;}
 .speed-row{display:flex;align-items:center;gap:10px;margin-bottom:4px;}
+/* Path drawing */
+.path-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0 6px;}
+#btn-path-mode.active{background:var(--yellow);color:#000;}
+#fp-canvas.path-mode{cursor:crosshair;}
 </style>
 </head>
 <body>
@@ -770,8 +782,21 @@ td{padding:6px 8px;border-bottom:1px solid #21262d;}
       <input type="file" id="fp-file" accept="image/*" onchange="uploadFloorplan(this)" style="color:var(--text)"></div>
     <button class="bd" onclick="clearPoints()" style="margin-left:auto">Clear all points</button>
   </div>
-  <p style="font-size:.8rem;color:var(--dim);margin-top:8px">
-    Click on the map to place a point, then press <b style="color:var(--white)">Measure at this point</b>.
+  <!-- Path drawing toolbar -->
+  <div class="path-toolbar">
+    <button id="btn-path-mode" class="bb" onclick="togglePathMode()">&#9998; Draw Path</button>
+    <button class="bd" onclick="undoWaypoint()">&#8617; Undo</button>
+    <button class="br" onclick="clearPath()">&#10005; Clear Path</button>
+    <span id="path-mode-hint" style="font-size:.78rem;color:var(--dim)">
+      Normal mode &mdash; click map to place a manual survey point
+    </span>
+  </div>
+  <p style="font-size:.78rem;color:var(--dim);margin-bottom:6px">
+    <span id="path-click-hint">Click map to place point &rarr; press <b style="color:var(--white)">Measure at this point</b>.</span>
+    <span id="path-draw-hint" style="display:none">
+      <b style="color:var(--yellow)">Left-click</b> = add waypoint (yellow) &nbsp;&nbsp;
+      <b style="color:#f85149">Right-click</b> = add test point (red circle &mdash; robot stops &amp; measures here)
+    </span>
   </p>
   <div id="fp-wrap">
     <div class="fp-ph" id="fp-ph">No floor plan loaded</div>
@@ -785,6 +810,33 @@ td{padding:6px 8px;border-bottom:1px solid #21262d;}
     </div>
     <div id="measure-status" style="margin-top:8px;font-size:.82rem;color:var(--dim)"></div>
   </div>
+</div>
+
+<!-- PATH SURVEY SECTION -->
+<div class="ctrl" style="margin-top:4px">
+  <h2>&#128663; Path Survey</h2>
+  <p style="font-size:.82rem;color:var(--dim);margin-bottom:12px">
+    Draw a route on the floor plan above, then run the robot along it automatically.
+    Enter the real-world dimensions so distances convert correctly to drive times.
+  </p>
+  <div class="row" style="margin-bottom:12px">
+    <div><label>Floor plan width (m)</label>
+      <input type="number" id="fp-scale-w" value="10" min="0.5" max="500" step="0.5" style="width:100px"></div>
+    <div><label>Floor plan height (m)</label>
+      <input type="number" id="fp-scale-h" value="8"  min="0.5" max="500" step="0.5" style="width:100px"></div>
+    <div><label>Robot speed (m/s)</label>
+      <input type="number" id="path-speed" value="0.15" min="0.02" max="0.8" step="0.01" style="width:90px"></div>
+    <div><label>Turn rate (&#176;/s)</label>
+      <input type="number" id="path-degps" value="90" min="10" max="360" step="5" style="width:90px"></div>
+  </div>
+  <div id="path-summary" style="font-size:.82rem;color:var(--cyan);margin-bottom:10px">
+    No path drawn yet.
+  </div>
+  <div class="row">
+    <button class="bg" onclick="runPathSurvey()" id="btn-run-path">&#9654; Run Path Survey</button>
+    <button class="br" onclick="stopPathSurvey()">&#9632; Stop</button>
+  </div>
+  <div id="path-run-status" style="margin-top:10px;font-size:.85rem;color:var(--dim)"></div>
 </div>
 <div id="pts-sec" style="display:none">
   <div class="sec">Collected Survey Points</div>
@@ -1061,6 +1113,8 @@ window.addEventListener('DOMContentLoaded',()=>setDut());
 const canvas=document.getElementById('fp-canvas');
 const ctx=canvas.getContext('2d');
 let fpImg=null,pendX=null,pendY=null,survPts=[];
+let pathMode=false, pathWaypoints=[];  // [{px_pct,py_pct,is_test_point}]
+let pathPollTimer=null;
 
 async function uploadFloorplan(inp){
   const file=inp.files[0];if(!file)return;
@@ -1071,26 +1125,150 @@ async function uploadFloorplan(inp){
   fpImg=new Image();fpImg.onload=()=>{canvas.width=fpImg.width;canvas.height=fpImg.height;redraw();};
   fpImg.src='data:image/png;base64,'+d.b64;
 }
+
+// ── Path mode toggle ──────────────────────────────────────────────────────────
+function togglePathMode(){
+  pathMode=!pathMode;
+  const btn=document.getElementById('btn-path-mode');
+  btn.classList.toggle('active',pathMode);
+  btn.textContent=pathMode?'✏ Path Mode ON':'✏ Draw Path';
+  canvas.classList.toggle('path-mode',pathMode);
+  document.getElementById('path-click-hint').style.display=pathMode?'none':'';
+  document.getElementById('path-draw-hint').style.display=pathMode?'':'none';
+  document.getElementById('path-mode-hint').textContent=pathMode
+    ?'Path mode active — left-click waypoint, right-click test point'
+    :'Normal mode — click map to place a manual survey point';
+  // Hide measure bar when switching to path mode
+  if(pathMode){pendX=null;pendY=null;document.getElementById('measure-bar').style.display='none';}
+  redraw();
+}
+
+function _canvasCoords(e){
+  const rect=canvas.getBoundingClientRect();
+  return {
+    px: ((e.clientX-rect.left)*(canvas.width /rect.width )/canvas.width )*100,
+    py: ((e.clientY-rect.top )*(canvas.height/rect.height)/canvas.height)*100,
+  };
+}
+
+// Left-click handler
 canvas.addEventListener('click',function(e){
   if(!fpImg)return;
-  const rect=canvas.getBoundingClientRect();
-  pendX=((e.clientX-rect.left)*(canvas.width/rect.width)/canvas.width)*100;
-  pendY=((e.clientY-rect.top)*(canvas.height/rect.height)/canvas.height)*100;
+  const {px,py}=_canvasCoords(e);
+  if(pathMode){
+    pathWaypoints.push({px_pct:round2(px),py_pct:round2(py),is_test_point:false});
+    _savePath(); redraw(); updatePathSummary(); return;
+  }
+  pendX=px; pendY=py;
   document.getElementById('measure-bar').style.display='block';
-  document.getElementById('pending-lbl').textContent='Point at ('+pendX.toFixed(1)+'%, '+pendY.toFixed(1)+'%)';
+  document.getElementById('pending-lbl').textContent='Point at ('+px.toFixed(1)+'%, '+py.toFixed(1)+'%)';
   document.getElementById('measure-status').textContent='';
   redraw();
 });
+
+// Right-click handler — add test point in path mode
+canvas.addEventListener('contextmenu',function(e){
+  if(!fpImg||!pathMode)return;
+  e.preventDefault();
+  const {px,py}=_canvasCoords(e);
+  pathWaypoints.push({px_pct:round2(px),py_pct:round2(py),is_test_point:true});
+  _savePath(); redraw(); updatePathSummary();
+});
+
+function round2(v){return Math.round(v*100)/100;}
+
 function cancelPoint(){pendX=null;pendY=null;document.getElementById('measure-bar').style.display='none';redraw();}
+
+function undoWaypoint(){
+  if(!pathWaypoints.length)return;
+  pathWaypoints.pop();
+  _savePath(); redraw(); updatePathSummary();
+}
+
+function clearPath(){
+  if(!pathWaypoints.length)return;
+  if(!confirm('Clear the drawn path?'))return;
+  pathWaypoints=[];
+  _savePath(); redraw(); updatePathSummary();
+}
+
+async function _savePath(){
+  try{await fetch('/api/survey/path',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({path:pathWaypoints})});}catch(e){}
+}
+
+function updatePathSummary(){
+  const tp=pathWaypoints.filter(w=>w.is_test_point).length;
+  const wp=pathWaypoints.length;
+  const el=document.getElementById('path-summary');
+  if(!wp){el.textContent='No path drawn yet.';el.style.color='var(--dim)';return;}
+  el.style.color='var(--cyan)';
+  el.textContent=wp+' waypoint'+(wp!==1?'s':'')+' — '+tp+' test point'+(tp!==1?'s':'')+' (red circles)';
+}
+
+// ── Canvas redraw ─────────────────────────────────────────────────────────────
 function redraw(){
   if(!fpImg)return;
-  ctx.clearRect(0,0,canvas.width,canvas.height);ctx.drawImage(fpImg,0,0);
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  ctx.drawImage(fpImg,0,0);
+
+  // ── Draw path: yellow polyline + dots ────────────────────────────────────
+  if(pathWaypoints.length>1){
+    ctx.beginPath();
+    ctx.moveTo(pathWaypoints[0].px_pct/100*canvas.width,
+               pathWaypoints[0].py_pct/100*canvas.height);
+    pathWaypoints.forEach(w=>{
+      ctx.lineTo(w.px_pct/100*canvas.width, w.py_pct/100*canvas.height);
+    });
+    ctx.strokeStyle='rgba(255,210,0,0.85)';ctx.lineWidth=3;
+    ctx.setLineDash([8,4]);ctx.stroke();ctx.setLineDash([]);
+  }
+
+  // Draw direction arrows on each segment
+  for(let i=0;i<pathWaypoints.length-1;i++){
+    const ax=pathWaypoints[i  ].px_pct/100*canvas.width;
+    const ay=pathWaypoints[i  ].py_pct/100*canvas.height;
+    const bx=pathWaypoints[i+1].px_pct/100*canvas.width;
+    const by=pathWaypoints[i+1].py_pct/100*canvas.height;
+    const mx=(ax+bx)/2, my=(ay+by)/2;
+    const ang=Math.atan2(by-ay,bx-ax);
+    const as=8;
+    ctx.save();ctx.translate(mx,my);ctx.rotate(ang);
+    ctx.beginPath();ctx.moveTo(as,0);ctx.lineTo(-as,-as*0.6);ctx.lineTo(-as,as*0.6);ctx.closePath();
+    ctx.fillStyle='rgba(255,210,0,0.9)';ctx.fill();
+    ctx.restore();
+  }
+
+  // Draw waypoints and test points
+  let testNum=0;
+  pathWaypoints.forEach((w,i)=>{
+    const cx=w.px_pct/100*canvas.width, cy=w.py_pct/100*canvas.height;
+    if(w.is_test_point){
+      testNum++;
+      // Red filled circle with number
+      ctx.beginPath();ctx.arc(cx,cy,12,0,Math.PI*2);
+      ctx.fillStyle='rgba(248,81,73,0.9)';ctx.fill();
+      ctx.strokeStyle='white';ctx.lineWidth=2;ctx.stroke();
+      ctx.fillStyle='white';ctx.font='bold 11px sans-serif';ctx.textAlign='center';
+      ctx.fillText(testNum,cx,cy+4);
+    } else {
+      // Yellow dot waypoint
+      ctx.beginPath();ctx.arc(cx,cy,6,0,Math.PI*2);
+      ctx.fillStyle='rgba(255,210,0,0.9)';ctx.fill();
+      ctx.strokeStyle='rgba(0,0,0,0.5)';ctx.lineWidth=1.5;ctx.stroke();
+    }
+  });
+
+  // ── Existing survey points (green) ────────────────────────────────────────
   survPts.forEach((p,i)=>{
     const cx=p.px_pct/100*canvas.width,cy=p.py_pct/100*canvas.height;
     ctx.beginPath();ctx.arc(cx,cy,10,0,Math.PI*2);ctx.fillStyle='rgba(63,185,80,0.85)';ctx.fill();
     ctx.strokeStyle='white';ctx.lineWidth=2;ctx.stroke();
     ctx.fillStyle='white';ctx.font='bold 11px sans-serif';ctx.textAlign='center';ctx.fillText(i+1,cx,cy+4);
   });
+
+  // Pending point (yellow crosshair)
   if(pendX!=null){
     const cx=pendX/100*canvas.width,cy=pendY/100*canvas.height;
     ctx.beginPath();ctx.arc(cx,cy,10,0,Math.PI*2);ctx.fillStyle='rgba(227,179,65,0.85)';ctx.fill();
@@ -1154,9 +1332,12 @@ async function deletePoint(i){
 async function loadSurveyState(){
   try{const r=await fetch('/api/survey_state');const d=await r.json();
     survPts=d.points||[];
+    pathWaypoints=d.path||[];
+    updatePathSummary();
     if(d.floorplan_b64){document.getElementById('fp-ph').style.display='none';canvas.style.display='block';
       fpImg=new Image();fpImg.onload=()=>{canvas.width=fpImg.width;canvas.height=fpImg.height;redraw();renderPts();if(survPts.length)document.getElementById('pts-sec').style.display='';};
       fpImg.src='data:image/png;base64,'+d.floorplan_b64;}
+    else{redraw();}
   }catch(e){}
 }
 loadSurveyState();
@@ -1174,6 +1355,58 @@ async function genHeatmap(){
   document.getElementById('hm-img').src='data:image/png;base64,'+d.b64;
   document.getElementById('hm-img-wrap').style.display='block';
 }
+// ── Path Survey ───────────────────────────────────────────────────────────────
+async function runPathSurvey(){
+  if(!pathWaypoints.length){
+    document.getElementById('path-run-status').textContent='Draw a path first (Draw Path button above).';return;
+  }
+  const testPts=pathWaypoints.filter(w=>w.is_test_point);
+  if(!testPts.length){
+    document.getElementById('path-run-status').textContent='Right-click at least one point on the path to mark it as a test point (red circle).';return;
+  }
+  const payload={
+    path:      pathWaypoints,
+    scale_w:   parseFloat(document.getElementById('fp-scale-w').value)||10,
+    scale_h:   parseFloat(document.getElementById('fp-scale-h').value)||8,
+    speed_mps: parseFloat(document.getElementById('path-speed').value)||0.15,
+    deg_per_sec:parseFloat(document.getElementById('path-degps').value)||90,
+    server_ip: document.getElementById('srv-ip').value.trim(),
+    iperf_dur: parseInt(document.getElementById('ip-dur').value)||5,
+    udp_bw:    document.getElementById('udp-bw').value||'50M',
+    run_tcpdl: document.getElementById('chk-tcpdl').checked,
+    run_tcpul: document.getElementById('chk-tcpul').checked,
+    run_udpdl: document.getElementById('chk-udpdl').checked,
+    run_udpul: document.getElementById('chk-udpul').checked,
+    run_wifi:  document.getElementById('chk-wifi').checked,
+  };
+  document.getElementById('path-run-status').textContent='Starting path survey...';
+  const r=await fetch('/api/robot/run_path',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  const d=await r.json();
+  if(d.error){document.getElementById('path-run-status').textContent='Error: '+d.error;return;}
+  if(pathPollTimer)clearInterval(pathPollTimer);
+  pathPollTimer=setInterval(pollPathStatus,2000);
+}
+async function stopPathSurvey(){
+  await fetch('/api/robot/stop_path',{method:'POST'});
+  document.getElementById('path-run-status').textContent='Stop requested...';
+}
+async function pollPathStatus(){
+  try{
+    const r=await fetch('/api/robot/path_status');const d=await r.json();
+    const el=document.getElementById('path-run-status');
+    el.innerHTML=(d.running?'&#9654; ':'')+(d.progress||'');
+    if(d.done>0||d.total>0){
+      el.innerHTML+=' &nbsp;<span style="color:var(--cyan)">['+d.done+'/'+d.total+' test points]</span>';
+    }
+    if(!d.running&&pathPollTimer){
+      clearInterval(pathPollTimer);pathPollTimer=null;
+      // Refresh survey points on map
+      loadSurveyState();
+    }
+  }catch(e){}
+}
+
 // ── Robot Control ──────────────────────────────────────────────────────────────
 function setRobotMode(mode){
   ['dashboard','keyboard','bluetooth','auto_grid'].forEach(m=>{
@@ -1342,7 +1575,9 @@ def api_upload_floorplan():
 @app.route("/api/survey_state")
 def api_survey_state():
     with survey_lock:
-        return jsonify({"points": survey["points"], "floorplan_b64": survey["floorplan_b64"]})
+        return jsonify({"points":       survey["points"],
+                        "floorplan_b64": survey["floorplan_b64"],
+                        "path":          survey["path"]})
 
 @app.route("/api/measure_point", methods=["POST"])
 def api_measure_point():
@@ -1517,6 +1752,170 @@ def api_download_report():
     if not path or not os.path.exists(path): return "Not found", 404
     return send_file(path, as_attachment=True,
                      download_name=os.path.basename(path), mimetype="application/pdf")
+
+# ── Flask routes — Path Survey ──────────────────────────────────────────────────
+@app.route("/api/survey/path", methods=["GET", "POST"])
+def api_survey_path():
+    if request.method == "GET":
+        with survey_lock:
+            return jsonify({"path": survey["path"]})
+    data = request.get_json(force=True) or {}
+    with survey_lock:
+        survey["path"] = data.get("path", [])
+    return jsonify({"path": survey["path"]})
+
+@app.route("/api/robot/path_status")
+def api_robot_path_status():
+    with robot_lock:
+        return jsonify({
+            "running":  robot_state["path_running"],
+            "progress": robot_state["path_progress"],
+            "done":     robot_state["path_done"],
+            "total":    robot_state["path_total"],
+        })
+
+def _path_survey_worker(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, meas_cfg):
+    """Drive the robot along the drawn path, measuring at each red test point."""
+    m, err = _get_motor()
+    if err:
+        with robot_lock:
+            robot_state["path_progress"] = f"Motor error: {err}"
+            robot_state["path_running"]  = False
+        return
+
+    test_points = [w for w in waypoints if w.get("is_test_point")]
+    total = len(test_points)
+    done  = 0
+    cur_heading = 0.0   # degrees; 0 = right (+X), 90 = down (+Y)
+
+    with robot_lock:
+        robot_state["path_total"] = total
+        robot_state["path_done"]  = 0
+
+    try:
+        for i in range(len(waypoints)):
+            with robot_lock:
+                if robot_state["path_cancel"]: break
+
+            w = waypoints[i]
+
+            # ── At a test point: stop and measure ───────────────────────────
+            if w.get("is_test_point"):
+                m.stop(); time.sleep(0.5)
+                done += 1
+                with robot_lock:
+                    robot_state["path_progress"] = (
+                        f"Measuring test point {done}/{total} "
+                        f"({w['px_pct']:.0f}%, {w['py_pct']:.0f}%)")
+                    robot_state["path_done"] = done
+                _do_grid_measure(w["px_pct"], w["py_pct"], meas_cfg)
+                time.sleep(0.3)
+
+            # ── Drive to the next waypoint ───────────────────────────────────
+            if i + 1 >= len(waypoints):
+                break  # last point — nothing to drive to
+
+            nxt = waypoints[i + 1]
+            with robot_lock:
+                if robot_state["path_cancel"]: break
+
+            # Real-world delta (metres)
+            dx = (nxt["px_pct"] - w["px_pct"]) / 100.0 * scale_w
+            dy = (nxt["py_pct"] - w["py_pct"]) / 100.0 * scale_h
+            dist = (dx**2 + dy**2) ** 0.5
+            if dist < 0.01:
+                continue   # coincident points — skip
+
+            # Target heading in degrees (0=right, 90=down, matching canvas coords)
+            target_heading = math.degrees(math.atan2(dy, dx))
+
+            # Shortest rotation delta (-180 … +180)
+            delta = (target_heading - cur_heading + 540) % 360 - 180
+            turn_time = abs(delta) / max(deg_per_sec, 1)
+
+            with robot_lock:
+                robot_state["path_progress"] = (
+                    f"Segment {i+1}/{len(waypoints)-1}: "
+                    f"rotate {delta:+.0f}° then drive {dist:.1f}m")
+
+            # Rotate to face next waypoint
+            if abs(delta) > 2:
+                if delta > 0:
+                    m.turn_right(0.45)
+                else:
+                    m.turn_left(0.45)
+                time.sleep(turn_time)
+                m.stop()
+                time.sleep(0.2)
+                cur_heading = target_heading
+
+            # Drive straight to next waypoint
+            drive_time = dist / max(speed_mps, 0.01)
+            m.forward(0.5)
+            time.sleep(drive_time)
+            m.stop()
+            time.sleep(0.2)
+
+    except Exception as e:
+        with robot_lock:
+            robot_state["path_progress"] = f"Error: {e}"
+    finally:
+        try: m.stop()
+        except Exception: pass
+        with robot_lock:
+            cancelled = robot_state["path_cancel"]
+            robot_state["path_running"] = False
+            robot_state["path_cancel"]  = False
+            if "Error" not in robot_state["path_progress"]:
+                robot_state["path_progress"] = (
+                    "Cancelled." if cancelled
+                    else f"Path complete — {done}/{total} test points measured.")
+
+@app.route("/api/robot/run_path", methods=["POST"])
+def api_robot_run_path():
+    with robot_lock:
+        if robot_state["path_running"]:
+            return jsonify({"error": "Path survey already running"}), 409
+    data = request.get_json(force=True) or {}
+    waypoints   = data.get("path", [])
+    if not waypoints:
+        return jsonify({"error": "No waypoints provided"}), 400
+    test_pts = [w for w in waypoints if w.get("is_test_point")]
+    if not test_pts:
+        return jsonify({"error": "No test points on path — right-click to mark red test points"}), 400
+    scale_w     = float(data.get("scale_w",    10.0))
+    scale_h     = float(data.get("scale_h",     8.0))
+    speed_mps   = float(data.get("speed_mps",  0.15))
+    deg_per_sec = float(data.get("deg_per_sec", 90.0))
+    meas_cfg = {
+        "server_ip": data.get("server_ip", ""),
+        "iperf_dur": int(data.get("iperf_dur", 5)),
+        "run_tcpdl": data.get("run_tcpdl", True),
+        "run_tcpul": data.get("run_tcpul", True),
+        "run_udpdl": data.get("run_udpdl", False),
+        "udp_bw":    data.get("udp_bw",    "50M"),
+        "run_wifi":  data.get("run_wifi",  True),
+    }
+    # Save the path to survey state
+    with survey_lock:
+        survey["path"] = waypoints
+    with robot_lock:
+        robot_state["path_running"]  = True
+        robot_state["path_cancel"]   = False
+        robot_state["path_progress"] = "Starting..."
+        robot_state["path_done"]     = 0
+        robot_state["path_total"]    = len(test_pts)
+    threading.Thread(target=_path_survey_worker,
+                     args=(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, meas_cfg),
+                     daemon=True).start()
+    return jsonify({"status": "started", "waypoints": len(waypoints),
+                    "test_points": len(test_pts)})
+
+@app.route("/api/robot/stop_path", methods=["POST"])
+def api_robot_stop_path():
+    with robot_lock:
+        robot_state["path_cancel"] = True
+    return jsonify({"status": "stopping"})
 
 # ── Flask routes — Robot Control ────────────────────────────────────────────────
 @app.route("/api/robot/mode", methods=["GET", "POST"])
