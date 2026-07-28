@@ -95,6 +95,14 @@ robot_lock = threading.Lock()
 # Lazy motor import — only works on Pi with Adeept HAT wiring
 _motor_mod = None
 _motor_err = None
+def _read_distance_cm():
+    """Read latest HC-SR04 distance written by sensor_ctrl.py (cm), or None."""
+    try:
+        with open("/tmp/robomap_distance.txt") as f:
+            return float(f.read().strip())
+    except Exception:
+        return None
+
 def _get_motor():
     global _motor_mod, _motor_err
     if _motor_mod is not None:
@@ -1851,9 +1859,21 @@ def _path_survey_worker(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, mea
             # Drive straight to next waypoint
             drive_time = dist / max(speed_mps, 0.01)
             m.forward(0.5)
-            time.sleep(drive_time)
+            # Drive forward but stop early if HC-SR04 detects a wall within 25cm
+            t_start = time.time()
+            while time.time() - t_start < drive_time:
+                with robot_lock:
+                    if robot_state["path_cancel"]: break
+                # Read distance from sensor_ctrl shared file
+                wall_dist = _read_distance_cm()
+                if wall_dist is not None and wall_dist < 25:
+                    with robot_lock:
+                        robot_state["path_progress"] = (
+                            f"Wall detected at {wall_dist:.0f}cm — stopping early")
+                    break
+                time.sleep(0.05)
             m.stop()
-            time.sleep(0.2)
+            time.sleep(0.3)
 
     except Exception as e:
         with robot_lock:

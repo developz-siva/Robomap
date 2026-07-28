@@ -200,6 +200,10 @@ def main():
                 try:
                     import RPi.GPIO as GPIO
                     dist_cm = _us_distance_cm(GPIO)
+                    if dist_cm is not None:
+                        # Write to shared file so dashboard path worker can read it
+                        with open("/tmp/robomap_distance.txt", "w") as _f:
+                            _f.write(str(dist_cm))
                 except Exception:
                     pass
 
