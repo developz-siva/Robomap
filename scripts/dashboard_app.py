@@ -1838,15 +1838,16 @@ def _path_survey_worker(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, mea
                     f"Segment {i+1}/{len(waypoints)-1}: "
                     f"rotate {delta:+.0f}° then drive {dist:.1f}m")
 
-            # Rotate to face next waypoint
-            if abs(delta) > 2:
+            # Rotate to face next waypoint (ignore small misalignments < 15°)
+            if abs(delta) > 15:
+                turn_time = abs(delta) / max(deg_per_sec, 1)
                 if delta > 0:
-                    m.turn_right(0.45)
+                    m.turn_right(0.4)
                 else:
-                    m.turn_left(0.45)
+                    m.turn_left(0.4)
                 time.sleep(turn_time)
                 m.stop()
-                time.sleep(0.2)
+                time.sleep(0.3)
                 cur_heading = target_heading
 
             # Drive straight to next waypoint
