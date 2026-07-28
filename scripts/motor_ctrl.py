@@ -19,16 +19,16 @@ m3 = motor.DCMotor(pwm.channels[11], pwm.channels[10])  # Rear-Left
 m4 = motor.DCMotor(pwm.channels[8],  pwm.channels[9])   # Rear-Right
 
 def forward(speed=0.6):
-    m1.throttle =  speed
-    m2.throttle = -speed
-    m3.throttle = -speed
-    m4.throttle =  speed
-
-def backward(speed=0.6):
     m1.throttle = -speed
     m2.throttle =  speed
     m3.throttle =  speed
     m4.throttle = -speed
+
+def backward(speed=0.6):
+    m1.throttle =  speed
+    m2.throttle = -speed
+    m3.throttle = -speed
+    m4.throttle =  speed
 
 def turn_left(speed=0.5):
     m1.throttle =  speed

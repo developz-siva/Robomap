@@ -1846,15 +1846,17 @@ def _path_survey_worker(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, mea
                     f"Segment {i+1}/{len(waypoints)-1}: "
                     f"rotate {delta:+.0f}° then drive {dist:.1f}m")
 
-            # Rotation disabled for calibration — robot drives straight between waypoints
-            # Re-enable once forward speed and turn rate are calibrated on your floor
-            # if abs(delta) > 15:
-            #     turn_time = abs(delta) / max(deg_per_sec, 1)
-            #     if delta > 0: m.turn_right(0.4)
-            #     else:         m.turn_left(0.4)
-            #     time.sleep(turn_time); m.stop(); time.sleep(0.3)
-            #     cur_heading = target_heading
-            cur_heading = target_heading  # assume we're facing correctly
+            # Rotate to face next waypoint (strafe_right/left produce actual rotation)
+            if abs(delta) > 15:
+                turn_time = abs(delta) / max(deg_per_sec, 1)
+                if delta > 0:
+                    m.strafe_right(0.4)   # physically turns right
+                else:
+                    m.strafe_left(0.4)    # physically turns left
+                time.sleep(turn_time)
+                m.stop()
+                time.sleep(0.3)
+            cur_heading = target_heading
 
             # Drive straight to next waypoint
             drive_time = dist / max(speed_mps, 0.01)
