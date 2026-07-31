@@ -38,6 +38,8 @@ report_lock = threading.Lock()
 # ── Config ─────────────────────────────────────────────────────────────────────
 LOG_DIR       = "/home/admin/survey_logs/"
 UPLOAD_DIR    = "/home/admin/survey_logs/uploads/"
+FLOORPLAN_PATH = "/home/admin/survey_logs/uploads/floorplan.png"
+PATH_SAVE_FILE = "/home/admin/survey_logs/saved_path.json"
 DEFAULT_DUR   = 30
 DEFAULT_INT   = 5.0
 POLL_INTERVAL = 3
@@ -66,6 +68,37 @@ survey = {
     "fp_scale_h":  8.0,   # floor plan real-world height (metres)
 }
 survey_lock = threading.Lock()
+
+def _load_survey_from_disk():
+    """Reload floor plan and saved path from disk on startup."""
+    # Floor plan
+    if os.path.exists(FLOORPLAN_PATH):
+        try:
+            from PIL import Image
+            img = Image.open(FLOORPLAN_PATH).convert('RGB')
+            buf = io.BytesIO(); img.save(buf, format='PNG'); buf.seek(0)
+            b64 = base64.b64encode(buf.read()).decode()
+            with survey_lock:
+                survey["floorplan_path"] = FLOORPLAN_PATH
+                survey["floorplan_b64"]  = b64
+                survey["fp_w"], survey["fp_h"] = img.size
+            print(f"  Loaded floor plan: {FLOORPLAN_PATH} ({img.size[0]}x{img.size[1]})")
+        except Exception as e:
+            print(f"  [WARN] Could not load floor plan: {e}")
+    # Saved path
+    if os.path.exists(PATH_SAVE_FILE):
+        try:
+            with open(PATH_SAVE_FILE) as f:
+                data = json.load(f)
+            with survey_lock:
+                survey["path"]        = data.get("path", [])
+                survey["fp_scale_w"]  = data.get("fp_scale_w", 10.0)
+                survey["fp_scale_h"]  = data.get("fp_scale_h", 8.0)
+            n = len(survey["path"])
+            tp = sum(1 for w in survey["path"] if w.get("is_test_point"))
+            print(f"  Loaded saved path: {n} waypoints, {tp} test points")
+        except Exception as e:
+            print(f"  [WARN] Could not load saved path: {e}")
 
 # ── DUT config ──────────────────────────────────────────────────────────────────
 # mode: "phone"    → ADB (Android phone connected via USB)
@@ -1203,7 +1236,11 @@ function clearPath(){
 async function _savePath(){
   try{await fetch('/api/survey/path',{method:'POST',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({path:pathWaypoints})});}catch(e){}
+    body:JSON.stringify({
+      path:       pathWaypoints,
+      fp_scale_w: parseFloat(document.getElementById('fp-scale-w').value)||10,
+      fp_scale_h: parseFloat(document.getElementById('fp-scale-h').value)||8,
+    })});}catch(e){}
 }
 
 function updatePathSummary(){
@@ -1341,6 +1378,9 @@ async function loadSurveyState(){
   try{const r=await fetch('/api/survey_state');const d=await r.json();
     survPts=d.points||[];
     pathWaypoints=d.path||[];
+    // Restore saved scale values into UI inputs
+    if(d.fp_scale_w) document.getElementById('fp-scale-w').value=d.fp_scale_w;
+    if(d.fp_scale_h) document.getElementById('fp-scale-h').value=d.fp_scale_h;
     updatePathSummary();
     if(d.floorplan_b64){document.getElementById('fp-ph').style.display='none';canvas.style.display='block';
       fpImg=new Image();fpImg.onload=()=>{canvas.width=fpImg.width;canvas.height=fpImg.height;redraw();renderPts();if(survPts.length)document.getElementById('pts-sec').style.display='';};
@@ -1583,9 +1623,11 @@ def api_upload_floorplan():
 @app.route("/api/survey_state")
 def api_survey_state():
     with survey_lock:
-        return jsonify({"points":       survey["points"],
+        return jsonify({"points":        survey["points"],
                         "floorplan_b64": survey["floorplan_b64"],
-                        "path":          survey["path"]})
+                        "path":          survey["path"],
+                        "fp_scale_w":    survey["fp_scale_w"],
+                        "fp_scale_h":    survey["fp_scale_h"]})
 
 @app.route("/api/measure_point", methods=["POST"])
 def api_measure_point():
@@ -1766,10 +1808,22 @@ def api_download_report():
 def api_survey_path():
     if request.method == "GET":
         with survey_lock:
-            return jsonify({"path": survey["path"]})
+            return jsonify({"path": survey["path"],
+                            "fp_scale_w": survey["fp_scale_w"],
+                            "fp_scale_h": survey["fp_scale_h"]})
     data = request.get_json(force=True) or {}
     with survey_lock:
-        survey["path"] = data.get("path", [])
+        survey["path"]       = data.get("path", [])
+        if "fp_scale_w" in data: survey["fp_scale_w"] = float(data["fp_scale_w"])
+        if "fp_scale_h" in data: survey["fp_scale_h"] = float(data["fp_scale_h"])
+    # Persist to disk so path survives dashboard restarts
+    try:
+        with open(PATH_SAVE_FILE, "w") as f:
+            json.dump({"path":       survey["path"],
+                       "fp_scale_w": survey["fp_scale_w"],
+                       "fp_scale_h": survey["fp_scale_h"]}, f, indent=2)
+    except Exception as e:
+        print(f"  [WARN] Could not save path: {e}")
     return jsonify({"path": survey["path"]})
 
 @app.route("/api/robot/path_status")
@@ -2112,6 +2166,7 @@ if __name__ == "__main__":
     UPLOAD_DIR = os.path.join(LOG_DIR, "uploads/")
     os.makedirs(LOG_DIR, exist_ok=True)
     os.makedirs(UPLOAD_DIR, exist_ok=True)
+    _load_survey_from_disk()   # restore floor plan + path from last session
     print(f"  Robomap Dashboard  -->  http://{args.host}:{args.port}")
     print(f"  Logs: {LOG_DIR}")
     app.run(host=args.host, port=args.port, debug=False, threaded=True)
