@@ -129,9 +129,15 @@ robot_lock = threading.Lock()
 _motor_mod = None
 _motor_err = None
 def _read_distance_cm():
-    """Read latest HC-SR04 distance written by sensor_ctrl.py (cm), or None."""
+    """Read latest HC-SR04 distance written by sensor_ctrl.py (cm), or None.
+    Returns None if the file is older than 2 s (sensor daemon not running)
+    so a stale value from a previous session cannot trigger a false wall-stop."""
+    import os
     try:
-        with open("/tmp/robomap_distance.txt") as f:
+        path = "/tmp/robomap_distance.txt"
+        if time.time() - os.path.getmtime(path) > 2.0:
+            return None          # stale — sensor_ctrl.py not running
+        with open(path) as f:
             return float(f.read().strip())
     except Exception:
         return None
@@ -1895,10 +1901,12 @@ def _path_survey_worker(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, mea
             delta = (target_heading - cur_heading + 540) % 360 - 180
             turn_time = abs(delta) / max(deg_per_sec, 1)
 
+            drive_time = dist / max(speed_mps, 0.01)
             with robot_lock:
                 robot_state["path_progress"] = (
                     f"Segment {i+1}/{len(waypoints)-1}: "
-                    f"rotate {delta:+.0f}° then drive {dist:.1f}m")
+                    f"rotate {delta:+.0f}° then drive {dist:.2f}m "
+                    f"({drive_time:.1f}s @ {speed_mps}m/s)")
 
             # Rotate to face next waypoint (strafe_right/left produce actual rotation)
             if abs(delta) > 15:
@@ -1912,8 +1920,7 @@ def _path_survey_worker(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, mea
                 time.sleep(0.3)
             cur_heading = target_heading
 
-            # Drive straight to next waypoint
-            drive_time = dist / max(speed_mps, 0.01)
+            # Drive straight to next waypoint (drive_time already calculated above)
             m.forward(0.5)
             # Drive forward but stop early if HC-SR04 detects a wall within 25cm
             t_start = time.time()
