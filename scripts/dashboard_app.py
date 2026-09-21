@@ -2116,9 +2116,9 @@ def _path_survey_worker(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, mea
             if abs(delta) > 15:
                 turn_time = abs(delta) / max(deg_per_sec, 1)
                 if delta > 0:
-                    m.turn_right(0.4)   # clockwise (delta > 0 = CW in canvas coords)
+                    m.turn_left(0.4)    # delta > 0 = CW in canvas coords
                 else:
-                    m.turn_left(0.4)    # counter-clockwise
+                    m.turn_right(0.4)   # delta < 0 = CCW
                 time.sleep(turn_time)
                 m.stop()
                 time.sleep(0.3)
