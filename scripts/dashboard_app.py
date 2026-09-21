@@ -1920,21 +1920,64 @@ def _path_survey_worker(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, mea
                 time.sleep(0.3)
             cur_heading = target_heading
 
-            # Drive straight to next waypoint (drive_time already calculated above)
+            # Drive straight to next waypoint
+            # Strategy: if HC-SR04 is live, use it as a ruler (much more
+            # accurate than time × speed).  Fall back to timed drive if the
+            # sensor is unavailable or the path is not toward a wall.
             m.forward(0.5)
-            # Drive forward but stop early if HC-SR04 detects a wall within 25cm
-            t_start = time.time()
-            while time.time() - t_start < drive_time:
+            t_start      = time.time()
+            timeout      = drive_time * 2.5   # safety ceiling
+            d_before     = _read_distance_cm()
+            target_cm    = dist * 100.0        # metres → cm to travel
+
+            if d_before is not None and d_before > target_cm + 10:
+                # ── Sensor-distance mode ──────────────────────────────────
+                # Drive until the reading drops by target_cm (robot moved
+                # the intended distance toward the wall).
+                # Hard stop at 25 cm to avoid collisions.
                 with robot_lock:
-                    if robot_state["path_cancel"]: break
-                # Read distance from sensor_ctrl shared file
-                wall_dist = _read_distance_cm()
-                if wall_dist is not None and wall_dist < 25:
+                    robot_state["path_progress"] = (
+                        f"Segment {len(waypoints)-1}: "
+                        f"sensor-drive {dist:.2f}m "
+                        f"({d_before:.0f}cm → {d_before-target_cm:.0f}cm)")
+                while True:
                     with robot_lock:
-                        robot_state["path_progress"] = (
-                            f"Wall detected at {wall_dist:.0f}cm — stopping early")
-                    break
-                time.sleep(0.05)
+                        if robot_state["path_cancel"]: break
+                    d_now = _read_distance_cm()
+                    if d_now is None:
+                        # sensor lost mid-move — coast to time limit
+                        if time.time() - t_start >= drive_time:
+                            break
+                    else:
+                        travelled = d_before - d_now
+                        if travelled >= target_cm:
+                            break          # target reached ✓
+                        if d_now < 25:
+                            with robot_lock:
+                                robot_state["path_progress"] = (
+                                    f"Wall at {d_now:.0f}cm — stopped early")
+                            break
+                    if time.time() - t_start >= timeout:
+                        break              # safety timeout
+                    time.sleep(0.05)
+            else:
+                # ── Time-based fallback ───────────────────────────────────
+                # Sensor not available or path not toward a detectable wall.
+                with robot_lock:
+                    robot_state["path_progress"] = (
+                        f"Segment: time-drive {dist:.2f}m "
+                        f"({drive_time:.1f}s @ {speed_mps}m/s)")
+                while time.time() - t_start < drive_time:
+                    with robot_lock:
+                        if robot_state["path_cancel"]: break
+                    wall_dist = _read_distance_cm()
+                    if wall_dist is not None and wall_dist < 25:
+                        with robot_lock:
+                            robot_state["path_progress"] = (
+                                f"Wall at {wall_dist:.0f}cm — stopped early")
+                        break
+                    time.sleep(0.05)
+
             m.stop()
             time.sleep(0.3)
 
