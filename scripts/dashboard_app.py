@@ -894,6 +894,14 @@ td{padding:6px 8px;border-bottom:1px solid #21262d;}
     <div><label>Turn rate (&#176;/s)</label>
       <input type="number" id="path-degps" value="90" min="10" max="360" step="5" style="width:90px"></div>
   </div>
+  <div style="margin-bottom:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <label style="font-size:.82rem">Robot faces when placed:</label>
+    <button id="hd-e" class="bb" onclick="setHeading(0)"   title="Facing right on map">&#8594; East</button>
+    <button id="hd-s" class="bd" onclick="setHeading(90)"  title="Facing down on map">&#8595; South</button>
+    <button id="hd-w" class="bd" onclick="setHeading(180)" title="Facing left on map">&#8592; West</button>
+    <button id="hd-n" class="bd" onclick="setHeading(270)" title="Facing up on map">&#8593; North</button>
+    <span id="hd-label" style="font-size:.78rem;color:var(--dim)">0° (East)</span>
+  </div>
   <div id="path-summary" style="font-size:.82rem;color:var(--cyan);margin-bottom:10px">
     No path drawn yet.
   </div>
@@ -1524,6 +1532,18 @@ async function genHeatmap(){
   document.getElementById('hm-img').src='data:image/png;base64,'+d.b64;
   document.getElementById('hm-img-wrap').style.display='block';
 }
+// ── Heading selector ─────────────────────────────────────────────────────────
+let robotInitHeading = 0;
+const hdLabels = {0:'0° (East →)', 90:'90° (South ↓)', 180:'180° (West ←)', 270:'270° (North ↑)'};
+const hdIds    = {0:'hd-e', 90:'hd-s', 180:'hd-w', 270:'hd-n'};
+function setHeading(deg){
+  robotInitHeading = deg;
+  Object.entries(hdIds).forEach(([d,id])=>{
+    document.getElementById(id).className = parseInt(d)===deg ? 'bb' : 'bd';
+  });
+  document.getElementById('hd-label').textContent = hdLabels[deg]||deg+'°';
+}
+
 // ── Path Survey ───────────────────────────────────────────────────────────────
 async function runPathSurvey(){
   if(!pathWaypoints.length){
@@ -1534,11 +1554,12 @@ async function runPathSurvey(){
     document.getElementById('path-run-status').textContent='Right-click at least one point on the path to mark it as a test point (red circle).';return;
   }
   const payload={
-    path:      pathWaypoints,
-    scale_w:   parseFloat(document.getElementById('fp-scale-w').value)||10,
-    scale_h:   parseFloat(document.getElementById('fp-scale-h').value)||8,
-    speed_mps: parseFloat(document.getElementById('path-speed').value)||0.15,
-    deg_per_sec:parseFloat(document.getElementById('path-degps').value)||90,
+    path:         pathWaypoints,
+    scale_w:      parseFloat(document.getElementById('fp-scale-w').value)||10,
+    scale_h:      parseFloat(document.getElementById('fp-scale-h').value)||8,
+    speed_mps:    parseFloat(document.getElementById('path-speed').value)||0.15,
+    deg_per_sec:  parseFloat(document.getElementById('path-degps').value)||90,
+    init_heading: robotInitHeading,
     server_ip: document.getElementById('srv-ip').value.trim(),
     iperf_dur: parseInt(document.getElementById('ip-dur').value)||5,
     udp_bw:    document.getElementById('udp-bw').value||'50M',
@@ -2046,7 +2067,7 @@ def api_robot_path_status():
             "total":    robot_state["path_total"],
         })
 
-def _path_survey_worker(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, meas_cfg):
+def _path_survey_worker(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, init_heading, meas_cfg):
     """Drive the robot along the drawn path, measuring at each red test point."""
     m, err = _get_motor()
     if err:
@@ -2058,7 +2079,7 @@ def _path_survey_worker(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, mea
     test_points = [w for w in waypoints if w.get("is_test_point")]
     total = len(test_points)
     done  = 0
-    cur_heading = 0.0   # degrees; 0 = right (+X), 90 = down (+Y)
+    cur_heading = float(init_heading)  # set from UI: which way robot faces when placed
 
     with robot_lock:
         robot_state["path_total"] = total
@@ -2116,9 +2137,9 @@ def _path_survey_worker(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, mea
             if abs(delta) > 15:
                 turn_time = abs(delta) / max(deg_per_sec, 1)
                 if delta > 0:
-                    m.turn_left(0.4)    # delta > 0 = CW in canvas coords
+                    m.turn_right(0.4)   # delta > 0 = CW in canvas coords (Y-down)
                 else:
-                    m.turn_right(0.4)   # delta < 0 = CCW
+                    m.turn_left(0.4)    # delta < 0 = CCW
                 time.sleep(turn_time)
                 m.stop()
                 time.sleep(0.3)
@@ -2212,10 +2233,11 @@ def api_robot_run_path():
     test_pts = [w for w in waypoints if w.get("is_test_point")]
     if not test_pts:
         return jsonify({"error": "No test points on path — right-click to mark red test points"}), 400
-    scale_w     = float(data.get("scale_w",    10.0))
-    scale_h     = float(data.get("scale_h",     8.0))
-    speed_mps   = float(data.get("speed_mps",  0.15))
-    deg_per_sec = float(data.get("deg_per_sec", 90.0))
+    scale_w      = float(data.get("scale_w",      10.0))
+    scale_h      = float(data.get("scale_h",       8.0))
+    speed_mps    = float(data.get("speed_mps",    0.15))
+    deg_per_sec  = float(data.get("deg_per_sec",  90.0))
+    init_heading = float(data.get("init_heading",  0.0))
     meas_cfg = {
         "server_ip": data.get("server_ip", ""),
         "iperf_dur": int(data.get("iperf_dur", 5)),
@@ -2235,7 +2257,7 @@ def api_robot_run_path():
         robot_state["path_done"]     = 0
         robot_state["path_total"]    = len(test_pts)
     threading.Thread(target=_path_survey_worker,
-                     args=(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, meas_cfg),
+                     args=(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, init_heading, meas_cfg),
                      daemon=True).start()
     return jsonify({"status": "started", "waypoints": len(waypoints),
                     "test_points": len(test_pts)})
