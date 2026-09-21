@@ -40,6 +40,7 @@ LOG_DIR       = "/home/admin/survey_logs/"
 UPLOAD_DIR    = "/home/admin/survey_logs/uploads/"
 FLOORPLAN_PATH = "/home/admin/survey_logs/uploads/floorplan.png"
 PATH_SAVE_FILE = "/home/admin/survey_logs/saved_path.json"
+ROOMS_DIR     = "/home/admin/survey_logs/rooms/"   # named room profiles
 DEFAULT_DUR   = 30
 DEFAULT_INT   = 5.0
 POLL_INTERVAL = 3
@@ -829,6 +830,17 @@ td{padding:6px 8px;border-bottom:1px solid #21262d;}
       <input type="file" id="fp-file" accept="image/*" onchange="uploadFloorplan(this)" style="color:var(--text)"></div>
     <button class="bd" onclick="clearPoints()" style="margin-left:auto">Clear all points</button>
   </div>
+  <!-- Room profiles -->
+  <div class="path-toolbar" style="margin-bottom:6px;gap:6px;flex-wrap:wrap">
+    <span style="font-size:.8rem;color:var(--dim);align-self:center">Room:</span>
+    <select id="room-select" style="background:var(--panel);color:var(--white);border:1px solid var(--border);border-radius:4px;padding:3px 6px;font-size:.83rem">
+      <option value="">— select room —</option>
+    </select>
+    <button class="bb" onclick="loadRoom()" title="Load selected room's floor plan + path">&#8595; Load</button>
+    <input id="room-name" type="text" placeholder="Room name…" style="background:var(--panel);color:var(--white);border:1px solid var(--border);border-radius:4px;padding:3px 8px;font-size:.83rem;width:130px">
+    <button class="bg" onclick="saveRoom()" title="Save current floor plan + path as a room profile">&#128190; Save Room</button>
+    <span id="room-msg" style="font-size:.78rem;color:var(--dim)"></span>
+  </div>
   <!-- Path drawing toolbar -->
   <div class="path-toolbar">
     <button id="btn-path-mode" class="bb" onclick="togglePathMode()">&#9998; Draw Path</button>
@@ -1380,6 +1392,71 @@ async function deletePoint(i){
   redraw();renderPts();
   if(!survPts.length)document.getElementById('pts-sec').style.display='none';
 }
+// ── Room profile helpers ──────────────────────────────────────────────────────
+async function refreshRooms(){
+  try{
+    const r=await fetch('/api/rooms');
+    const d=await r.json();
+    const sel=document.getElementById('room-select');
+    const cur=sel.value;
+    sel.innerHTML='<option value="">— select room —</option>';
+    (d.rooms||[]).forEach(n=>{
+      const o=document.createElement('option');
+      o.value=o.textContent=n;
+      sel.appendChild(o);
+    });
+    if(cur) sel.value=cur;
+  }catch(e){}
+}
+
+async function saveRoom(){
+  const name=(document.getElementById('room-name').value||'').trim();
+  const msg=document.getElementById('room-msg');
+  if(!name){msg.textContent='Enter a room name first.';return;}
+  msg.textContent='Saving…';
+  try{
+    const r=await fetch('/api/rooms/save',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name})});
+    const d=await r.json();
+    if(d.error){msg.textContent='Error: '+d.error;}
+    else{
+      msg.textContent='✓ Saved "'+name+'"';
+      document.getElementById('room-name').value='';
+      await refreshRooms();
+      document.getElementById('room-select').value=name;
+    }
+  }catch(e){msg.textContent='Save failed.';}
+}
+
+async function loadRoom(){
+  const name=document.getElementById('room-select').value;
+  const msg=document.getElementById('room-msg');
+  if(!name){msg.textContent='Select a room first.';return;}
+  msg.textContent='Loading…';
+  try{
+    const r=await fetch('/api/rooms/load',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name})});
+    const d=await r.json();
+    if(d.error){msg.textContent='Error: '+d.error;return;}
+    // Restore floor plan
+    if(d.floorplan_b64){
+      document.getElementById('fp-ph').style.display='none';
+      canvas.style.display='block';
+      fpImg=new Image();
+      fpImg.onload=()=>{canvas.width=fpImg.width;canvas.height=fpImg.height;redraw();renderPts();};
+      fpImg.src='data:image/png;base64,'+d.floorplan_b64;
+    }
+    // Restore path + scale
+    pathWaypoints=d.path||[];
+    if(d.fp_scale_w) document.getElementById('fp-scale-w').value=d.fp_scale_w;
+    if(d.fp_scale_h) document.getElementById('fp-scale-h').value=d.fp_scale_h;
+    updatePathSummary();
+    msg.textContent='✓ Loaded "'+name+'"';
+  }catch(e){msg.textContent='Load failed.';}
+}
+
 async function loadSurveyState(){
   try{const r=await fetch('/api/survey_state');const d=await r.json();
     survPts=d.points||[];
@@ -1395,6 +1472,7 @@ async function loadSurveyState(){
   }catch(e){}
 }
 loadSurveyState();
+refreshRooms();
 
 // Heatmap & Report
 async function genHeatmap(){
@@ -1831,6 +1909,95 @@ def api_survey_path():
     except Exception as e:
         print(f"  [WARN] Could not save path: {e}")
     return jsonify({"path": survey["path"]})
+
+@app.route("/api/rooms", methods=["GET"])
+def api_rooms_list():
+    """List all saved room profiles."""
+    os.makedirs(ROOMS_DIR, exist_ok=True)
+    rooms = sorted([
+        d for d in os.listdir(ROOMS_DIR)
+        if os.path.isdir(os.path.join(ROOMS_DIR, d))
+    ])
+    return jsonify({"rooms": rooms})
+
+@app.route("/api/rooms/save", methods=["POST"])
+def api_rooms_save():
+    """Save current floor plan + path under a room name."""
+    data = request.get_json(force=True) or {}
+    name = (data.get("name") or "").strip().replace("/", "_").replace("..", "_")
+    if not name:
+        return jsonify({"error": "Room name required"}), 400
+    room_dir = os.path.join(ROOMS_DIR, name)
+    os.makedirs(room_dir, exist_ok=True)
+    saved = []
+    # Copy floor plan
+    if os.path.exists(FLOORPLAN_PATH):
+        import shutil
+        shutil.copy2(FLOORPLAN_PATH, os.path.join(room_dir, "floorplan.png"))
+        saved.append("floorplan")
+    # Copy path + scale
+    with survey_lock:
+        room_path = {
+            "path":       survey["path"],
+            "fp_scale_w": survey["fp_scale_w"],
+            "fp_scale_h": survey["fp_scale_h"],
+        }
+    with open(os.path.join(room_dir, "path.json"), "w") as f:
+        json.dump(room_path, f, indent=2)
+    saved.append("path")
+    print(f"  Room saved: {name} ({', '.join(saved)})")
+    return jsonify({"status": "saved", "room": name, "saved": saved})
+
+@app.route("/api/rooms/load", methods=["POST"])
+def api_rooms_load():
+    """Load a saved room profile — replaces current floor plan + path."""
+    import shutil, base64
+    data = request.get_json(force=True) or {}
+    name = (data.get("name") or "").strip().replace("/", "_").replace("..", "_")
+    room_dir = os.path.join(ROOMS_DIR, name)
+    if not os.path.isdir(room_dir):
+        return jsonify({"error": f"Room '{name}' not found"}), 404
+    loaded = []
+    fp_b64 = None
+    # Load floor plan
+    fp_src = os.path.join(room_dir, "floorplan.png")
+    if os.path.exists(fp_src):
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        shutil.copy2(fp_src, FLOORPLAN_PATH)
+        try:
+            img = Image.open(FLOORPLAN_PATH).convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, "PNG")
+            with survey_lock:
+                survey["floorplan_b64"]  = base64.b64encode(buf.getvalue()).decode()
+                survey["floorplan_path"] = FLOORPLAN_PATH
+            fp_b64 = survey["floorplan_b64"]
+            loaded.append("floorplan")
+        except Exception as e:
+            print(f"  [WARN] Could not load room floor plan: {e}")
+    # Load path + scale
+    path_src = os.path.join(room_dir, "path.json")
+    if os.path.exists(path_src):
+        with open(path_src) as f:
+            rp = json.load(f)
+        with survey_lock:
+            survey["path"]       = rp.get("path", [])
+            survey["fp_scale_w"] = rp.get("fp_scale_w", 10.0)
+            survey["fp_scale_h"] = rp.get("fp_scale_h",  8.0)
+        # Persist as active path
+        with open(PATH_SAVE_FILE, "w") as f:
+            json.dump(rp, f, indent=2)
+        loaded.append("path")
+    print(f"  Room loaded: {name} ({', '.join(loaded)})")
+    return jsonify({
+        "status":       "loaded",
+        "room":         name,
+        "loaded":       loaded,
+        "floorplan_b64": fp_b64,
+        "path":          survey["path"],
+        "fp_scale_w":    survey["fp_scale_w"],
+        "fp_scale_h":    survey["fp_scale_h"],
+    })
 
 @app.route("/api/robot/path_status")
 def api_robot_path_status():
