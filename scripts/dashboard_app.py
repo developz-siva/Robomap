@@ -831,13 +831,19 @@ td{padding:6px 8px;border-bottom:1px solid #21262d;}
     <button class="bd" onclick="clearPoints()" style="margin-left:auto">Clear all points</button>
   </div>
   <!-- Room profiles -->
+  <div style="margin-bottom:4px;display:flex;gap:4px;align-items:center;flex-wrap:wrap">
+    <span style="font-size:.8rem;color:var(--dim)">Floor:</span>
+    <button id="fl-btn-1" class="bb" onclick="selectFloor(1)" style="padding:2px 10px;font-size:.8rem">1st</button>
+    <button id="fl-btn-2" class="bd" onclick="selectFloor(2)" style="padding:2px 10px;font-size:.8rem">2nd</button>
+    <span id="fl-label" style="font-size:.78rem;color:var(--dim);margin-left:2px">Floor 1 active</span>
+  </div>
   <div class="path-toolbar" style="margin-bottom:6px;gap:6px;flex-wrap:wrap">
     <span style="font-size:.8rem;color:var(--dim);align-self:center">Room:</span>
     <select id="room-select" style="background:var(--panel);color:var(--white);border:1px solid var(--border);border-radius:4px;padding:3px 6px;font-size:.83rem">
       <option value="">— select room —</option>
     </select>
     <button class="bb" onclick="loadRoom()" title="Load selected room's floor plan + path">&#8595; Load</button>
-    <input id="room-name" type="text" placeholder="Room name…" style="background:var(--panel);color:var(--white);border:1px solid var(--border);border-radius:4px;padding:3px 8px;font-size:.83rem;width:130px">
+    <input id="room-name" type="text" placeholder="e.g. Living Room" style="background:var(--panel);color:var(--white);border:1px solid var(--border);border-radius:4px;padding:3px 8px;font-size:.83rem;width:130px">
     <button class="bg" onclick="saveRoom()" title="Save current floor plan + path as a room profile">&#128190; Save Room</button>
     <span id="room-msg" style="font-size:.78rem;color:var(--dim)"></span>
   </div>
@@ -1393,6 +1399,16 @@ async function deletePoint(i){
   if(!survPts.length)document.getElementById('pts-sec').style.display='none';
 }
 // ── Room profile helpers ──────────────────────────────────────────────────────
+let activeFloor=1;
+
+function selectFloor(n){
+  activeFloor=n;
+  document.getElementById('fl-label').textContent='Floor '+n+' active';
+  document.getElementById('fl-btn-1').className=n===1?'bb':'bd';
+  document.getElementById('fl-btn-2').className=n===2?'bb':'bd';
+  refreshRooms();
+}
+
 async function refreshRooms(){
   try{
     const r=await fetch('/api/rooms');
@@ -1400,11 +1416,31 @@ async function refreshRooms(){
     const sel=document.getElementById('room-select');
     const cur=sel.value;
     sel.innerHTML='<option value="">— select room —</option>';
-    (d.rooms||[]).forEach(n=>{
-      const o=document.createElement('option');
-      o.value=o.textContent=n;
-      sel.appendChild(o);
-    });
+    // Group by floor prefix "Floor N - name"
+    const prefix='Floor '+activeFloor+' - ';
+    const floorRooms=(d.rooms||[]).filter(n=>n.startsWith(prefix));
+    const otherRooms=(d.rooms||[]).filter(n=>!n.startsWith('Floor '));
+    if(floorRooms.length){
+      const grp=document.createElement('optgroup');
+      grp.label='Floor '+activeFloor;
+      floorRooms.forEach(n=>{
+        const o=document.createElement('option');
+        o.value=n;
+        o.textContent=n.slice(prefix.length);  // display without prefix
+        grp.appendChild(o);
+      });
+      sel.appendChild(grp);
+    }
+    if(otherRooms.length){
+      const grp=document.createElement('optgroup');
+      grp.label='Other';
+      otherRooms.forEach(n=>{
+        const o=document.createElement('option');
+        o.value=o.textContent=n;
+        grp.appendChild(o);
+      });
+      sel.appendChild(grp);
+    }
     if(cur) sel.value=cur;
   }catch(e){}
 }
@@ -1414,17 +1450,18 @@ async function saveRoom(){
   const msg=document.getElementById('room-msg');
   if(!name){msg.textContent='Enter a room name first.';return;}
   msg.textContent='Saving…';
+  const fullName='Floor '+activeFloor+' - '+name;
   try{
     const r=await fetch('/api/rooms/save',{method:'POST',
       headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({name})});
+      body:JSON.stringify({name:fullName})});
     const d=await r.json();
     if(d.error){msg.textContent='Error: '+d.error;}
     else{
-      msg.textContent='✓ Saved "'+name+'"';
+      msg.textContent='✓ Saved as "'+fullName+'"';
       document.getElementById('room-name').value='';
       await refreshRooms();
-      document.getElementById('room-select').value=name;
+      document.getElementById('room-select').value=fullName;
     }
   }catch(e){msg.textContent='Save failed.';}
 }
