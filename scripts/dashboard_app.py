@@ -2112,13 +2112,13 @@ def _path_survey_worker(waypoints, scale_w, scale_h, speed_mps, deg_per_sec, mea
                     f"rotate {delta:+.0f}° then drive {dist:.2f}m "
                     f"({drive_time:.1f}s @ {speed_mps}m/s)")
 
-            # Rotate to face next waypoint (strafe_right/left produce actual rotation)
+            # Rotate to face next waypoint using in-place turn commands
             if abs(delta) > 15:
                 turn_time = abs(delta) / max(deg_per_sec, 1)
                 if delta > 0:
-                    m.strafe_right(0.4)   # physically turns right
+                    m.turn_right(0.4)   # clockwise (delta > 0 = CW in canvas coords)
                 else:
-                    m.strafe_left(0.4)    # physically turns left
+                    m.turn_left(0.4)    # counter-clockwise
                 time.sleep(turn_time)
                 m.stop()
                 time.sleep(0.3)
