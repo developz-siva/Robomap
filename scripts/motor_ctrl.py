@@ -31,15 +31,15 @@ def forward(speed=0.6):
     """All 4 wheels forward — robot drives straight ahead."""
     m1.throttle = -speed   # FL forward
     m2.throttle =  speed   # FR forward
-    m3.throttle = -speed   # RL forward (inverted wiring)
-    m4.throttle =  speed   # RR forward (inverted wiring)
+    m3.throttle =  speed   # RL forward
+    m4.throttle = -speed   # RR forward
 
 def backward(speed=0.6):
     """All 4 wheels backward — robot drives straight back."""
     m1.throttle =  speed
     m2.throttle = -speed
-    m3.throttle =  speed
-    m4.throttle = -speed
+    m3.throttle = -speed
+    m4.throttle =  speed
 
 def turn_left(speed=0.5):
     """Spin CCW in place — left side back, right side forward."""
