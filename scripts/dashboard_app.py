@@ -172,6 +172,91 @@ _MOTOR_CMDS = {
     'stop':  lambda m, s: m.stop(),
 }
 
+# ── Camera / Head servo ────────────────────────────────────────────────────────
+# Head tilt servo on PCA9685 channel 0 (same board @ 0x5F).
+# Angle 0°=down, 90°=centre, 150°=up (adjust limits to match your servo bracket).
+_HEAD_TILT_ANGLE = 90   # degrees — start centred
+_HEAD_TILT_MIN   = 30
+_HEAD_TILT_MAX   = 150
+_HEAD_TILT_STEP  = 15
+
+_camera_lock = threading.Lock()
+_camera_obj  = None   # picamera2 or cv2.VideoCapture instance
+
+def _angle_to_duty(deg):
+    """Convert servo angle (0-180°) to PCA9685 16-bit duty cycle."""
+    pulse_us = 500 + (deg / 180.0) * 2000   # 500–2500 µs
+    period_us = 1_000_000 / 50               # 50 Hz → 20 000 µs
+    return int((pulse_us / period_us) * 65535)
+
+def _set_head_tilt(deg):
+    """Move tilt servo to absolute angle (degrees)."""
+    global _HEAD_TILT_ANGLE
+    deg = max(_HEAD_TILT_MIN, min(_HEAD_TILT_MAX, deg))
+    _HEAD_TILT_ANGLE = deg
+    try:
+        import busio
+        from board import SCL, SDA
+        from adafruit_pca9685 import PCA9685 as _PCA
+        i2c = busio.I2C(SCL, SDA)
+        pca = _PCA(i2c, address=0x5f)
+        pca.frequency = 50
+        pca.channels[0].duty_cycle = _angle_to_duty(deg)
+    except Exception as e:
+        return str(e)
+    return None
+
+def _gen_camera_frames():
+    """Generator: yield MJPEG frames from picamera2 (fallback: OpenCV)."""
+    global _camera_obj
+    try:
+        from picamera2 import Picamera2
+        with _camera_lock:
+            if _camera_obj is None:
+                cam = Picamera2()
+                cfg = cam.create_video_configuration(
+                    main={"size": (640, 480), "format": "RGB888"})
+                cam.configure(cfg)
+                cam.start()
+                _camera_obj = cam
+            cam = _camera_obj
+        while True:
+            frame = cam.capture_array()
+            from PIL import Image as _Img
+            buf = io.BytesIO()
+            _Img.fromarray(frame).save(buf, format="JPEG", quality=70)
+            yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+                   + buf.getvalue() + b"\r\n")
+            time.sleep(0.05)
+    except Exception:
+        # Fallback to OpenCV (USB webcam / legacy camera)
+        try:
+            import cv2
+            with _camera_lock:
+                if not isinstance(_camera_obj, type(None)):
+                    pass  # reuse
+                cap = cv2.VideoCapture(0)
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH,  640)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    time.sleep(0.1); continue
+                _, jpg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+                       + jpg.tobytes() + b"\r\n")
+                time.sleep(0.05)
+        except Exception:
+            # No camera available — send a static grey placeholder frame
+            from PIL import Image as _Img, ImageDraw as _Draw
+            img = _Img.new("RGB", (320, 240), (40, 40, 40))
+            _Draw.Draw(img).text((60, 110), "No camera found", fill=(180, 180, 180))
+            buf = io.BytesIO(); img.save(buf, "JPEG"); data = buf.getvalue()
+            while True:
+                yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+                       + data + b"\r\n")
+                time.sleep(1)
+
 METRIC_LABELS = {
     "rssi_dbm":     "Signal Strength (dBm)",
     "tx_mbps":      "TX Speed (Mbps)",
@@ -1011,6 +1096,26 @@ td{padding:6px 8px;border-bottom:1px solid #21262d;}
   <div id="robot-motor-err" style="color:var(--red);font-size:.82rem;margin-top:8px;display:none"></div>
 </div>
 
+<!-- Camera & Head Tilt panel -->
+<div class="ctrl" style="margin-top:4px">
+  <h2>&#127909; Camera &amp; Head Tilt</h2>
+  <div style="display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap">
+    <div style="flex:1;min-width:240px">
+      <img id="cam-feed" src="/video_feed"
+           style="width:100%;border-radius:6px;background:#111;border:1px solid var(--border)"
+           onerror="this.style.opacity='0.3'"
+           alt="Camera feed">
+    </div>
+    <div style="display:flex;flex-direction:column;gap:8px;align-items:center;padding-top:8px">
+      <button class="bd" onclick="headCmd('up')"     style="width:72px;padding:10px 0;font-size:1.2rem" title="Tilt Up">&#8593;</button>
+      <button class="bd" onclick="headCmd('centre')" style="width:72px;padding:6px 0;font-size:.8rem"   title="Centre">&#9675; Ctr</button>
+      <button class="bd" onclick="headCmd('down')"   style="width:72px;padding:10px 0;font-size:1.2rem" title="Tilt Down">&#8595;</button>
+      <span id="head-angle-lbl" style="font-size:.78rem;color:var(--dim)">90°</span>
+    </div>
+  </div>
+  <div id="head-err" style="color:var(--red);font-size:.8rem;margin-top:6px;display:none"></div>
+</div>
+
 <!-- Keyboard SSH panel -->
 <div id="robot-panel-keyboard" class="ctrl" style="display:none">
   <h2>&#9000; Keyboard Control via SSH</h2>
@@ -1623,6 +1728,21 @@ function startCmd(cmd){_held=true;sendCmd(cmd);}
 function releaseCmd(){if(_held){_held=false;sendCmd('stop');}}
 document.addEventListener('mouseup',()=>{if(_held)releaseCmd();});
 document.addEventListener('touchend',()=>{if(_held)releaseCmd();});
+
+// Head tilt control
+async function headCmd(dir){
+  const errEl=document.getElementById('head-err');
+  try{
+    const r=await fetch('/api/head',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({dir})});
+    const d=await r.json();
+    if(d.error){errEl.style.display='';errEl.textContent='Head error: '+d.error;}
+    else{errEl.style.display='none';
+      const lbl=document.getElementById('head-angle-lbl');
+      if(lbl) lbl.textContent=d.angle+'°';
+    }
+  }catch(e){errEl.style.display='';errEl.textContent='Request failed: '+e;}
+}
 
 // Grid survey
 let gridPollTimer=null;
@@ -2430,6 +2550,32 @@ def api_robot_stop_grid():
     with robot_lock:
         robot_state["grid_cancel"] = True
     return jsonify({"status": "stopping"})
+
+# ── Camera & head-servo routes ──────────────────────────────────────────────────
+from flask import Response as _Response
+
+@app.route("/video_feed")
+def video_feed():
+    return _Response(_gen_camera_frames(),
+                     mimetype="multipart/x-mixed-replace; boundary=frame")
+
+@app.route("/api/head", methods=["POST"])
+def api_head():
+    data = request.get_json(silent=True) or {}
+    direction = data.get("dir", "")  # "up", "down", "centre"
+    global _HEAD_TILT_ANGLE
+    if direction == "up":
+        target = _HEAD_TILT_ANGLE + _HEAD_TILT_STEP
+    elif direction == "down":
+        target = _HEAD_TILT_ANGLE - _HEAD_TILT_STEP
+    elif direction == "centre":
+        target = 90
+    else:
+        return jsonify({"error": "unknown direction"}), 400
+    err = _set_head_tilt(target)
+    if err:
+        return jsonify({"error": err}), 500
+    return jsonify({"angle": _HEAD_TILT_ANGLE})
 
 # ── Entry point ─────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
